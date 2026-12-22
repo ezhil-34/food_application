@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+server/node_modules/
+web/node_modules/
+
+# Environment variables & secret keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.json
+
+# Build outputs
+dist/
+server/dist/
+web/dist/
+
+# Local SQLite database & runtime files
+server/data/*.db
+server/data/*.db-wal
+server/data/*.db-shm
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Downloaded archive (extracted files remain in dataset/)
+dataset.zip

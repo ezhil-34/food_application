@@ -1,0 +1,15 @@
+{
+  "name": "twiggy-genie",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Twiggy Genie - Food delivery platform with Streamable HTTP MCP server and AI ordering assistant",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "build": "npm --prefix server run build && npm --prefix web run build",
+    "start": "npm --prefix server run start",
+    "seed": "npm --prefix server run seed",
+    "evals": "npm --prefix server run evals",
+    "test": "npm --prefix server run test"
+  }
+}
