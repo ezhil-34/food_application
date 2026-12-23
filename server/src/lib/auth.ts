@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { getDb } from '../db/database.js';
+import { COLLECTIONS, getDb } from '../db/database.js';
 import { CITY_COORDS, TOKEN_TTL_MS } from '../config.js';
 import { normalizeAllergen } from './guardrails.js';
-import type { Diet, User } from '../types.js';
+import type { Diet, User, UserRole } from '../types.js';
 
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
   const actualSalt = salt || crypto.randomBytes(16).toString('hex');
@@ -18,66 +18,67 @@ export function verifyPassword(password: string, hash: string, salt: string): bo
   return crypto.timingSafeEqual(derived, expected);
 }
 
-export function mapUserRow(row: Record<string, unknown>): User {
-  let allergens: string[] = [];
-  try {
-    allergens = JSON.parse(String(row.allergens || '[]'));
-  } catch {
-    allergens = [];
-  }
+export function mapUserDoc(data: Record<string, unknown>): User {
+  const allergensRaw = data.allergens;
+  const allergens = Array.isArray(allergensRaw) ? allergensRaw.map(String) : [];
+  const role: UserRole = data.role === 'hotel' ? 'hotel' : 'user';
   return {
-    id: String(row.id),
-    email: String(row.email),
-    name: String(row.name),
-    city: String(row.city),
-    address: String(row.address),
-    lat: Number(row.lat),
-    lng: Number(row.lng),
-    diet: String(row.diet) as Diet,
+    id: String(data.id),
+    email: String(data.email),
+    name: String(data.name),
+    role,
+    restaurant_id: data.restaurant_id ? String(data.restaurant_id) : null,
+    city: String(data.city),
+    address: String(data.address),
+    lat: Number(data.lat),
+    lng: Number(data.lng),
+    diet: String(data.diet) as Diet,
     allergens,
-    budget: Number(row.budget),
-    is_eval: Boolean(row.is_eval),
-    created_at: String(row.created_at),
+    budget: Number(data.budget),
+    is_eval: Boolean(data.is_eval),
+    created_at: String(data.created_at),
   };
 }
 
-export function createSession(userId: string): string {
+export async function createSession(userId: string): Promise<string> {
   const db = getDb();
   const token = `twg_${crypto.randomBytes(24).toString('base64url')}`;
   const now = new Date();
   const expires = new Date(now.getTime() + TOKEN_TTL_MS);
-  db.prepare(
-    `INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`
-  ).run(token, userId, now.toISOString(), expires.toISOString());
+  await db.collection(COLLECTIONS.sessions).doc(token).set({
+    token,
+    user_id: userId,
+    created_at: now.toISOString(),
+    expires_at: expires.toISOString(),
+  });
   return token;
 }
 
-export function getUserByToken(token: string): User | null {
+export async function getUserByToken(token: string): Promise<User | null> {
   if (!token) return null;
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT u.*, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token = ?`
-    )
-    .get(token) as Record<string, unknown> | undefined;
-  if (!row) return null;
-  if (new Date(String(row.expires_at)).getTime() < Date.now()) {
-    db.prepare(`DELETE FROM sessions WHERE token = ?`).run(token);
+  const sessionRef = db.collection(COLLECTIONS.sessions).doc(token);
+  const sessionSnap = await sessionRef.get();
+  if (!sessionSnap.exists) return null;
+
+  const session = sessionSnap.data()!;
+  if (new Date(String(session.expires_at)).getTime() < Date.now()) {
+    await sessionRef.delete();
     return null;
   }
-  return mapUserRow(row);
+
+  const userSnap = await db.collection(COLLECTIONS.users).doc(String(session.user_id)).get();
+  if (!userSnap.exists) return null;
+  return mapUserDoc(userSnap.data()!);
 }
 
-export function createEvalUserWithToken(profile: {
+export async function createEvalUserWithToken(profile: {
   diet?: Diet;
   allergens?: string[];
   city?: string;
   budget?: number;
   name?: string;
-}): { user: User; token: string } {
+}): Promise<{ user: User; token: string }> {
   const db = getDb();
   const city = profile.city && CITY_COORDS[profile.city] ? profile.city : 'Bengaluru';
   const coords = CITY_COORDS[city];
@@ -92,28 +93,28 @@ export function createEvalUserWithToken(profile: {
   const { hash, salt } = hashPassword(crypto.randomBytes(16).toString('hex'));
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO users (id, email, name, password_hash, password_salt, city, address, lat, lng, diet, allergens, budget, is_eval, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run(
+  const userDoc = {
     id,
     email,
-    profile.name || 'Eval User',
-    hash,
-    salt,
+    name: profile.name || 'Eval User',
+    role: 'user' as UserRole,
+    restaurant_id: null,
+    password_hash: hash,
+    password_salt: salt,
     city,
-    coords.defaultAddress,
-    coords.lat,
-    coords.lng,
+    address: coords.defaultAddress,
+    lat: coords.lat,
+    lng: coords.lng,
     diet,
-    JSON.stringify(allergens),
+    allergens,
     budget,
-    now
-  );
+    is_eval: true,
+    created_at: now,
+  };
 
-  const row = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as Record<string, unknown>;
-  const user = mapUserRow(row);
-  const token = createSession(user.id);
+  await db.collection(COLLECTIONS.users).doc(id).set(userDoc);
+  const user = mapUserDoc(userDoc);
+  const token = await createSession(user.id);
   return { user, token };
 }
 
@@ -134,18 +135,40 @@ export interface AuthenticatedRequest extends Request {
   token?: string;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Missing Authorization Bearer token' });
-    return;
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Missing Authorization Bearer token' });
+      return;
+    }
+    const user = await getUserByToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Invalid or expired bearer token' });
+      return;
+    }
+    req.user = user;
+    req.token = token;
+    next();
+  } catch (err) {
+    next(err);
   }
-  const user = getUserByToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Invalid or expired bearer token' });
-    return;
-  }
-  req.user = user;
-  req.token = token;
-  next();
+}
+
+export function requireRole(role: UserRole) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.user.role !== role) {
+      res.status(403).json({ error: `This action requires a ${role} account.` });
+      return;
+    }
+    next();
+  };
 }

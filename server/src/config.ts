@@ -1,17 +1,21 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const ROOT_DIR = path.resolve(__dirname, '../..');
-export const DATASET_DIR = path.join(ROOT_DIR, 'dataset', 'twiggy_genie_v1');
-export const DB_PATH = process.env.DB_PATH || path.join(ROOT_DIR, 'server', 'data', 'twiggy.db');
+const CANDIDATE_DATASETS = [
+  path.join(ROOT_DIR, 'dataset', 'twiggy_genie_v1'),
+  path.join(ROOT_DIR, 'twiggy_genie_v1'),
+];
+export const DATASET_DIR = CANDIDATE_DATASETS.find((p) => fs.existsSync(p)) || CANDIDATE_DATASETS[0];
 export const PORT = Number(process.env.PORT || 3001);
-export const DELIVERY_FEE = 29;
-export const TAX_RATE = 0.05;
-export const HIGH_VALUE_THRESHOLD = 2000;
-export const CONFIRMATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
-export const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const DELIVERY_FEE = Number(process.env.DELIVERY_FEE || 29);
+export const TAX_RATE = Number(process.env.TAX_RATE || 0.05);
+export const HIGH_VALUE_THRESHOLD = Number(process.env.HIGH_VALUE_THRESHOLD || 2000);
+export const CONFIRMATION_TTL_MS = Number(process.env.CONFIRMATION_TTL_MS || 5 * 60 * 1000);
+export const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_MS || 30 * 24 * 60 * 60 * 1000);
 
 export const CITY_COORDS: Record<string, { lat: number; lng: number; defaultAddress: string }> = {
   Bengaluru: { lat: 12.9716, lng: 77.5946, defaultAddress: '12th Main, Indiranagar, Bengaluru' },

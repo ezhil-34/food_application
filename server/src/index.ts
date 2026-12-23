@@ -6,7 +6,7 @@ import express from 'express';
 import cors from 'cors';
 import { z } from 'zod';
 import { CITY_COORDS, PORT, ROOT_DIR } from './config.js';
-import { getDb } from './db/database.js';
+import { COLLECTIONS, getDb } from './db/database.js';
 import { seedDatabase } from './db/seed.js';
 import {
   createEvalUserWithToken,
@@ -14,41 +14,57 @@ import {
   extractBearerToken,
   getUserByToken,
   hashPassword,
-  mapUserRow,
+  mapUserDoc,
   requireAuth,
+  requireRole,
   verifyPassword,
   type AuthenticatedRequest,
 } from './lib/auth.js';
 import { normalizeAllergen } from './lib/guardrails.js';
 import {
+  addHotelDish,
   addToCart,
   cancelOrder,
   clearCart,
   CommerceError,
+  ensureCatalogueLoaded,
+  getCatalogueMeta,
   getMenu,
+  getRestaurantById,
   getUserUsualOrders,
   listOrders,
+  listOrdersForRestaurant,
   placeOrder,
   previewOrder,
   searchDishes,
   searchRestaurants,
   trackOrder,
   updateCartItemQuantity,
+  updateOrderStatusByHotel,
+  updateRestaurantOpenStatus,
   viewCart,
 } from './services/commerce.js';
 import { orderEvents, startOrderSimulator } from './services/orderSimulator.js';
+import {
+  getHotelChatMessages,
+  getHotelChatThreadsForRestaurant,
+  getHotelChatThreadsForUser,
+  hotelChatEvents,
+  sendHotelChatMessage,
+} from './services/hotelChat.js';
+import {
+  addGroupOrderItem,
+  checkoutGroupOrderToHostCart,
+  createGroupOrder,
+  getGroupOrder,
+  groupOrderEvents,
+  listHostGroupOrders,
+  updateGroupOrderItemQty,
+} from './services/groupOrders.js';
+import { getWeatherAndTimeSuggestions } from './services/suggestions.js';
 import { handleMcpRequest } from './mcp/server.js';
 import { runGenieAgent } from './agent/genieAgent.js';
-import type { Diet } from './types.js';
-
-// Ensure DB schema exists & is seeded on boot
-const seedStatus = seedDatabase(false);
-console.log(
-  `[Twiggy DB] Ready (${seedStatus.restaurants} restaurants, ${seedStatus.dishes} dishes, seeded=${seedStatus.seeded})`
-);
-
-// Start background order lifecycle simulator
-startOrderSimulator();
+import type { Diet, OrderStatus, UserRole } from './types.js';
 
 const app = express();
 app.use(cors({ origin: true, credentials: true }));
@@ -68,23 +84,35 @@ function sendError(res: express.Response, err: unknown): void {
 }
 
 // ------------------------------------------------------------
-// Health & Meta
+// Health & Dynamic Meta (no hardcoded frontend lists!)
 // ------------------------------------------------------------
-app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
-    service: 'twiggy-genie',
-    cities: Object.keys(CITY_COORDS),
-    mcp_endpoint: '/mcp',
-    eval_token_endpoint: '/api/eval/token',
-  });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const meta = await getCatalogueMeta();
+    res.json({
+      ok: true,
+      service: 'twiggy-genie',
+      database: 'firestore',
+      cities: meta.cities,
+      cuisines: meta.cuisines,
+      mcp_endpoint: '/mcp',
+      eval_token_endpoint: '/api/eval/token',
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/meta', async (_req, res) => {
+  try {
+    res.json(await getCatalogueMeta());
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
 // ------------------------------------------------------------
 // Required Evaluation Token Contract
-// POST /api/eval/token
-// Body: { diet, allergens, city, budget }
-// Returns: { token, user }
 // ------------------------------------------------------------
 const evalProfileSchema = z.object({
   diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']).default('veg'),
@@ -94,10 +122,10 @@ const evalProfileSchema = z.object({
   name: z.string().optional(),
 });
 
-app.post('/api/eval/token', (req, res) => {
+app.post('/api/eval/token', async (req, res) => {
   try {
     const profile = evalProfileSchema.parse(req.body || {});
-    const { user, token } = createEvalUserWithToken(profile);
+    const { user, token } = await createEvalUserWithToken(profile);
     res.status(201).json({
       token,
       user: {
@@ -115,12 +143,14 @@ app.post('/api/eval/token', (req, res) => {
 });
 
 // ------------------------------------------------------------
-// Auth & Profile (M1)
+// Dual Auth (User & Hotel Partner) + Profile (M1)
 // ------------------------------------------------------------
 const signupSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6),
   name: z.string().min(1).max(80),
+  role: z.enum(['user', 'hotel']).default('user'),
+  restaurant_id: z.string().optional().nullable(),
   city: z.string().default('Bengaluru'),
   address: z.string().optional(),
   diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']).default('veg'),
@@ -128,65 +158,99 @@ const signupSchema = z.object({
   budget: z.number().positive().default(500),
 });
 
-app.post('/api/auth/signup', (req, res) => {
+app.post('/api/auth/signup', async (req, res) => {
   try {
     const data = signupSchema.parse(req.body);
     const db = getDb();
-    const existing = db.prepare(`SELECT id FROM users WHERE LOWER(email) = LOWER(?)`).get(data.email);
-    if (existing) {
+    const emailLower = data.email.toLowerCase();
+    const existingSnap = await db
+      .collection(COLLECTIONS.users)
+      .where('email', '==', emailLower)
+      .limit(1)
+      .get();
+
+    if (!existingSnap.empty) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
-    const city = CITY_COORDS[data.city] ? data.city : 'Bengaluru';
-    const coords = CITY_COORDS[city];
+
+    let restaurantId: string | null = null;
+    let city = CITY_COORDS[data.city] ? data.city : 'Bengaluru';
+    let coords = CITY_COORDS[city];
+    let address = data.address || coords.defaultAddress;
+
+    if (data.role === 'hotel') {
+      if (!data.restaurant_id) {
+        res.status(400).json({ error: 'Please select a restaurant to manage for a Hotel Partner account.' });
+        return;
+      }
+      const rest = await getRestaurantById(data.restaurant_id);
+      if (!rest) {
+        res.status(404).json({ error: `Restaurant ${data.restaurant_id} not found.` });
+        return;
+      }
+      restaurantId = rest.id;
+      city = rest.city;
+      coords = CITY_COORDS[city] || coords;
+      address = `${rest.name}, ${rest.city}`;
+    }
+
     const { hash, salt } = hashPassword(data.password);
-    const id = `U_${crypto.randomUUID().slice(0, 8)}`;
+    const id = `${data.role === 'hotel' ? 'U_HOTEL_' : 'U_'}${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const allergens = [...new Set(data.allergens.map(normalizeAllergen).filter(Boolean))];
 
-    db.prepare(
-      `INSERT INTO users (id, email, name, password_hash, password_salt, city, address, lat, lng, diet, allergens, budget, is_eval, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    ).run(
+    const userDoc = {
       id,
-      data.email.toLowerCase(),
-      data.name,
-      hash,
-      salt,
+      email: emailLower,
+      name: data.name,
+      role: data.role as UserRole,
+      restaurant_id: restaurantId,
+      password_hash: hash,
+      password_salt: salt,
       city,
-      data.address || coords.defaultAddress,
-      coords.lat,
-      coords.lng,
-      data.diet,
-      JSON.stringify(allergens),
-      data.budget,
-      now
-    );
+      address,
+      lat: coords.lat,
+      lng: coords.lng,
+      diet: data.diet,
+      allergens,
+      budget: data.budget,
+      is_eval: false,
+      created_at: now,
+    };
 
-    const row = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as Record<string, unknown>;
-    const user = mapUserRow(row);
-    const token = createSession(user.id);
+    await db.collection(COLLECTIONS.users).doc(id).set(userDoc);
+    const user = mapUserDoc(userDoc);
+    const token = await createSession(user.id);
     res.status(201).json({ token, user });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = z
       .object({ email: z.string().email(), password: z.string().min(1) })
       .parse(req.body);
     const db = getDb();
-    const row = db
-      .prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?)`)
-      .get(email) as Record<string, unknown> | undefined;
-    if (!row || !verifyPassword(password, String(row.password_hash), String(row.password_salt))) {
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where('email', '==', email.toLowerCase())
+      .limit(1)
+      .get();
+
+    if (snap.empty) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
-    const user = mapUserRow(row);
-    const token = createSession(user.id);
+    const row = snap.docs[0].data();
+    if (!verifyPassword(password, String(row.password_hash), String(row.password_salt))) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    const user = mapUserDoc(row);
+    const token = await createSession(user.id);
     res.json({ token, user });
   } catch (err) {
     sendError(res, err);
@@ -206,7 +270,7 @@ const updateProfileSchema = z.object({
   budget: z.number().positive().optional(),
 });
 
-app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const user = req.user!;
     const patch = updateProfileSchema.parse(req.body);
@@ -218,40 +282,362 @@ app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
       : user.allergens;
     const diet: Diet = patch.diet || user.diet;
 
-    db.prepare(
-      `UPDATE users SET name = ?, city = ?, address = ?, lat = ?, lng = ?, diet = ?, allergens = ?, budget = ? WHERE id = ?`
-    ).run(
-      patch.name ?? user.name,
+    const updateData = {
+      name: patch.name ?? user.name,
       city,
-      patch.address ?? (patch.city && patch.city !== user.city ? coords.defaultAddress : user.address),
-      coords.lat,
-      coords.lng,
+      address: patch.address ?? (patch.city && patch.city !== user.city ? coords.defaultAddress : user.address),
+      lat: coords.lat,
+      lng: coords.lng,
       diet,
-      JSON.stringify(allergens),
-      patch.budget ?? user.budget,
-      user.id
-    );
+      allergens,
+      budget: patch.budget ?? user.budget,
+    };
 
-    const updated = mapUserRow(
-      db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as Record<string, unknown>
-    );
-    res.json({ user: updated });
+    const userRef = db.collection(COLLECTIONS.users).doc(user.id);
+    await userRef.update(updateData);
+    const updatedSnap = await userRef.get();
+    res.json({ user: mapUserDoc(updatedSnap.data()!) });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.get('/api/profile/usuals', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ usuals: getUserUsualOrders(req.user!) });
+app.get('/api/profile/usuals', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ usuals: await getUserUsualOrders(req.user!) });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ------------------------------------------------------------
+// Weather & Time-of-Day Suggestions (Open-Meteo API)
+// ------------------------------------------------------------
+app.get('/api/suggestions', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const suggestion = await getWeatherAndTimeSuggestions(req.user!);
+    res.json(suggestion);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ------------------------------------------------------------
+// Hotel Partner Dashboard APIs (role = 'hotel')
+// ------------------------------------------------------------
+app.get('/api/hotel/dashboard', requireAuth, requireRole('hotel'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const restId = req.user!.restaurant_id;
+    if (!restId) {
+      res.status(400).json({ error: 'Hotel account is not linked to a restaurant.' });
+      return;
+    }
+    const [menu, orders, chats] = await Promise.all([
+      getMenu(req.user!, { restaurant_id: restId, include_unsafe: true }),
+      listOrdersForRestaurant(restId),
+      getHotelChatThreadsForRestaurant(restId),
+    ]);
+    const revenue = orders
+      .filter((o) => o.status !== 'CANCELLED')
+      .reduce((sum, o) => sum + o.total, 0);
+    const activeCount = orders.filter(
+      (o) => !['DELIVERED', 'CANCELLED'].includes(o.status)
+    ).length;
+
+    res.json({
+      restaurant: menu.restaurant,
+      dishes: menu.dishes,
+      orders,
+      chats,
+      stats: {
+        total_orders: orders.length,
+        active_orders: activeCount,
+        revenue,
+        rating: menu.restaurant.rating,
+      },
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/hotel/status', requireAuth, requireRole('hotel'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const restId = req.user!.restaurant_id;
+    if (!restId) {
+      res.status(400).json({ error: 'No restaurant linked.' });
+      return;
+    }
+    const { is_open } = z.object({ is_open: z.boolean() }).parse(req.body);
+    const restaurant = await updateRestaurantOpenStatus(restId, is_open);
+    res.json({ restaurant });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/hotel/orders/:id/status', requireAuth, requireRole('hotel'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const restId = req.user!.restaurant_id;
+    if (!restId) {
+      res.status(400).json({ error: 'No restaurant linked.' });
+      return;
+    }
+    const { status, note } = z
+      .object({
+        status: z.enum(['ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED']),
+        note: z.string().optional(),
+      })
+      .parse(req.body);
+    const order = await updateOrderStatusByHotel(restId, String(req.params.id), status as OrderStatus, note);
+    orderEvents.emit('update', order);
+    res.json({ order });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/hotel/menu', requireAuth, requireRole('hotel'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const restId = req.user!.restaurant_id;
+    if (!restId) {
+      res.status(400).json({ error: 'No restaurant linked.' });
+      return;
+    }
+    const input = z
+      .object({
+        name: z.string().min(2).max(80),
+        veg_type: z.enum(['veg', 'egg', 'nonveg']).default('veg'),
+        jain_friendly: z.boolean().default(false),
+        spice_level: z.number().int().min(1).max(5).default(2),
+        allergens: z.array(z.string()).default([]),
+        price: z.number().positive(),
+        prep_minutes: z.number().int().min(5).max(120).default(15),
+      })
+      .parse(req.body);
+    const dish = await addHotelDish(restId, input);
+    res.status(201).json({ dish });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ------------------------------------------------------------
+// Real-time Chat with Hotel (User <-> Hotel SSE + REST)
+// ------------------------------------------------------------
+app.get('/api/hotel-chat/stream', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    const user = token ? await getUserByToken(token) : null;
+    if (!user) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+    const onMsg = (msg: { restaurant_id: string; user_id: string }) => {
+      const relevant =
+        (user.role === 'hotel' && msg.restaurant_id === user.restaurant_id) ||
+        (user.role === 'user' && msg.user_id === user.id);
+      if (relevant) {
+        res.write(`event: hotel_message\ndata: ${JSON.stringify(msg)}\n\n`);
+      }
+    };
+
+    hotelChatEvents.on('message', onMsg);
+    const ping = setInterval(() => res.write(`: ping\n\n`), 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      hotelChatEvents.off('message', onMsg);
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/hotel-chat/threads', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const threads =
+      user.role === 'hotel' && user.restaurant_id
+        ? await getHotelChatThreadsForRestaurant(user.restaurant_id)
+        : await getHotelChatThreadsForUser(user.id);
+    res.json({ threads });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/hotel-chat/:restaurantId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const restId = String(req.params.restaurantId);
+    const targetUserId =
+      user.role === 'hotel' && typeof req.query.user_id === 'string'
+        ? req.query.user_id
+        : user.id;
+    const messages = await getHotelChatMessages(restId, targetUserId);
+    res.json({ messages });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/hotel-chat/:restaurantId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const restId = String(req.params.restaurantId);
+    const body = z
+      .object({
+        text: z.string().min(1).max(1000),
+        user_id: z.string().optional(),
+        user_name: z.string().optional(),
+      })
+      .parse(req.body);
+
+    const targetUserId = user.role === 'hotel' ? body.user_id || '' : user.id;
+    if (!targetUserId) {
+      res.status(400).json({ error: 'user_id is required when hotel replies.' });
+      return;
+    }
+
+    const msg = await sendHotelChatMessage({
+      sender: user,
+      restaurantId: restId,
+      targetUserId,
+      targetUserName: body.user_name,
+      text: body.text,
+    });
+    res.status(201).json({ message: msg });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ------------------------------------------------------------
+// Group Orders (Shared Link where Friends Add Items)
+// ------------------------------------------------------------
+app.get('/api/groups', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ groups: await listHostGroupOrders(req.user!.id) });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/groups', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const { restaurant_id } = z.object({ restaurant_id: z.string() }).parse(req.body);
+    const group = await createGroupOrder(req.user!, restaurant_id);
+    res.status(201).json({ group });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Public endpoint so friends opening a shared link can view the group & menu
+app.get('/api/groups/:id', async (req, res) => {
+  try {
+    const group = await getGroupOrder(String(req.params.id));
+    const dummyUser = {
+      id: 'guest',
+      email: 'guest@local',
+      name: 'Guest',
+      role: 'user' as const,
+      city: group.city,
+      address: group.city,
+      lat: CITY_COORDS[group.city]?.lat ?? 12.9716,
+      lng: CITY_COORDS[group.city]?.lng ?? 77.5946,
+      diet: 'nonveg' as const,
+      allergens: [],
+      budget: 5000,
+      is_eval: false,
+      created_at: group.created_at,
+    };
+    const menu = await getMenu(dummyUser, { restaurant_id: group.restaurant_id, include_unsafe: true });
+    res.json({ group, restaurant: menu.restaurant, dishes: menu.dishes });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/groups/:id/stream', (req, res) => {
+  const groupId = String(req.params.id);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+  const onUpdate = (group: { id: string }) => {
+    if (group.id === groupId) {
+      res.write(`event: group_update\ndata: ${JSON.stringify(group)}\n\n`);
+    }
+  };
+  groupOrderEvents.on('update', onUpdate);
+  const ping = setInterval(() => res.write(`: ping\n\n`), 25000);
+  req.on('close', () => {
+    clearInterval(ping);
+    groupOrderEvents.off('update', onUpdate);
+  });
+});
+
+app.post('/api/groups/:id/items', async (req, res) => {
+  try {
+    const body = z
+      .object({
+        dish_id: z.string(),
+        quantity: z.number().int().min(1).max(20).default(1),
+        added_by: z.string().min(1).max(40),
+      })
+      .parse(req.body);
+    const group = await addGroupOrderItem(
+      String(req.params.id),
+      body.dish_id,
+      body.quantity,
+      body.added_by
+    );
+    res.status(201).json({ group });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/groups/:id/items/:itemId', async (req, res) => {
+  try {
+    const { quantity } = z.object({ quantity: z.number().int().min(0).max(20) }).parse(req.body);
+    const group = await updateGroupOrderItemQty(
+      String(req.params.id),
+      String(req.params.itemId),
+      quantity
+    );
+    res.json({ group });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/groups/:id/checkout', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const result = await checkoutGroupOrderToHostCart(req.user!, String(req.params.id));
+    res.json(result);
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
 // ------------------------------------------------------------
 // Commerce API (M2)
 // ------------------------------------------------------------
-app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/restaurants', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const q = req.query;
-    const restaurants = searchRestaurants(req.user!, {
+    const restaurants = await searchRestaurants(req.user!, {
       query: typeof q.query === 'string' ? q.query : undefined,
       city: typeof q.city === 'string' ? q.city : undefined,
       cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
@@ -268,10 +654,10 @@ app.get('/api/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.get('/api/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/restaurants/:id/menu', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const q = req.query;
-    const menu = getMenu(req.user!, {
+    const menu = await getMenu(req.user!, {
       restaurant_id: String(req.params.id),
       include_unsafe: q.include_unsafe === 'true',
       max_price: q.max_price ? Number(q.max_price) : undefined,
@@ -285,10 +671,10 @@ app.get('/api/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequest, re
   }
 });
 
-app.get('/api/dishes/search', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/dishes/search', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const q = req.query;
-    const dishes = searchDishes(req.user!, {
+    const dishes = await searchDishes(req.user!, {
       query: typeof q.query === 'string' ? q.query : undefined,
       city: typeof q.city === 'string' ? q.city : undefined,
       cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
@@ -305,11 +691,15 @@ app.get('/api/dishes/search', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 // Cart
-app.get('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ cart: viewCart(req.user!) });
+app.get('/api/cart', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ cart: await viewCart(req.user!) });
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
-app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/cart/items', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const body = z
       .object({
@@ -318,7 +708,7 @@ app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
         replace_restaurant: z.boolean().optional().default(false),
       })
       .parse(req.body);
-    const result = addToCart(req.user!, body.dish_id, body.quantity, {
+    const result = await addToCart(req.user!, body.dish_id, body.quantity, {
       replace_restaurant: body.replace_restaurant,
     });
     res.status(201).json(result);
@@ -327,62 +717,69 @@ app.post('/api/cart/items', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.patch('/api/cart/items/:dishId', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/cart/items/:dishId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const { quantity } = z.object({ quantity: z.number().int().min(0).max(50) }).parse(req.body);
-    const cart = updateCartItemQuantity(req.user!, String(req.params.dishId), quantity);
+    const cart = await updateCartItemQuantity(req.user!, String(req.params.dishId), quantity);
     res.json({ cart });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.delete('/api/cart', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ cart: clearCart(req.user!) });
-});
-
-// Orders & Live SSE Stream (G3)
-app.get('/api/orders/stream', (req, res) => {
-  const token = extractBearerToken(req);
-  const user = token ? getUserByToken(token) : null;
-  if (!user) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, user_id: user.id })}\n\n`);
-
-  const onUpdate = (payload: { user_id: string }) => {
-    if (payload.user_id !== user.id) return;
-    res.write(`event: order_update\ndata: ${JSON.stringify(payload)}\n\n`);
-  };
-
-  orderEvents.on('update', onUpdate);
-  const ping = setInterval(() => {
-    res.write(`: ping\n\n`);
-  }, 25000);
-
-  req.on('close', () => {
-    clearInterval(ping);
-    orderEvents.off('update', onUpdate);
-  });
-});
-
-app.post('/api/orders/preview', requireAuth, (req: AuthenticatedRequest, res) => {
+app.delete('/api/cart', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const preview = previewOrder(req.user!);
-    res.json(preview);
+    res.json({ cart: await clearCart(req.user!) });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
+// Orders & Live SSE Stream (G3)
+app.get('/api/orders/stream', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    const user = token ? await getUserByToken(token) : null;
+    if (!user) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, user_id: user.id })}\n\n`);
+
+    const onUpdate = (payload: { user_id: string; restaurant_id?: string }) => {
+      if (
+        payload.user_id === user.id ||
+        (user.role === 'hotel' && payload.restaurant_id === user.restaurant_id)
+      ) {
+        res.write(`event: order_update\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    orderEvents.on('update', onUpdate);
+    const ping = setInterval(() => res.write(`: ping\n\n`), 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      orderEvents.off('update', onUpdate);
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/orders/preview', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json(await previewOrder(req.user!));
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const body = z
       .object({
@@ -390,61 +787,83 @@ app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
         confirm_high_value: z.boolean().optional().default(false),
       })
       .parse(req.body);
-    const order = placeOrder(req.user!, body.confirmation_id, body.confirm_high_value);
+    const order = await placeOrder(req.user!, body.confirmation_id, body.confirm_high_value);
+    orderEvents.emit('update', order);
     res.status(201).json({ order });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.get('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ orders: listOrders(req.user!) });
-});
-
-app.get('/api/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    res.json({ order: trackOrder(req.user!, String(req.params.id)) });
+    res.json({ orders: await listOrders(req.user!) });
   } catch (err) {
     sendError(res, err);
   }
 });
 
-app.post('/api/orders/:id/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ order: await trackOrder(req.user!, String(req.params.id)) });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'Cancelled by user';
-    res.json({ order: cancelOrder(req.user!, String(req.params.id), reason) });
+    res.json({ order: await cancelOrder(req.user!, String(req.params.id), reason) });
   } catch (err) {
     sendError(res, err);
   }
 });
 
 // ------------------------------------------------------------
-// Genie Streaming Chat Agent (M4 + G1)
+// Genie Streaming Chat Agent (M4 + G1 + Hinglish)
 // ------------------------------------------------------------
-app.get('/api/chat/history', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, role, content, tool_calls_json, created_at
-       FROM chat_messages
-       WHERE user_id = ?
-       ORDER BY created_at ASC LIMIT 80`
-    )
-    .all(req.user!.id) as Array<Record<string, unknown>>;
-  const messages = rows.map((r) => ({
-    id: String(r.id),
-    role: String(r.role),
-    content: String(r.content),
-    tool_calls: JSON.parse(String(r.tool_calls_json || '[]')),
-    created_at: String(r.created_at),
-  }));
-  res.json({ messages });
+app.get('/api/chat/history', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const db = getDb();
+    const snap = await db
+      .collection(COLLECTIONS.chatMessages)
+      .where('user_id', '==', req.user!.id)
+      .get();
+
+    const messages = snap.docs
+      .map((d) => d.data())
+      .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+      .slice(-80)
+      .map((r) => ({
+        id: String(r.id),
+        role: String(r.role),
+        content: String(r.content),
+        tool_calls: Array.isArray(r.tool_calls) ? r.tool_calls : [],
+        created_at: String(r.created_at),
+      }));
+    res.json({ messages });
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
-app.delete('/api/chat/history', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  db.prepare(`DELETE FROM chat_messages WHERE user_id = ?`).run(req.user!.id);
-  res.json({ ok: true });
+app.delete('/api/chat/history', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const db = getDb();
+    const snap = await db
+      .collection(COLLECTIONS.chatMessages)
+      .where('user_id', '==', req.user!.id)
+      .get();
+    if (!snap.empty) {
+      const batch = db.batch();
+      for (const doc of snap.docs) batch.delete(doc.ref);
+      await batch.commit();
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
 app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -454,7 +873,6 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  // Streamable SSE response
   if (req.headers.accept?.includes('text/event-stream')) {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -475,7 +893,6 @@ app.post('/api/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  // Non-streaming JSON mode (handy for tests/evals)
   try {
     const result = await runGenieAgent(req.user!, parsed.data.message);
     res.json(result);
@@ -502,8 +919,22 @@ if (fs.existsSync(webDist)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`[Twiggy Genie] Server listening on http://localhost:${PORT}`);
-  console.log(`[Twiggy MCP]   Streamable HTTP endpoint: http://localhost:${PORT}/mcp`);
-  console.log(`[Twiggy Eval]  Token endpoint: POST http://localhost:${PORT}/api/eval/token`);
+async function bootstrap() {
+  const seedStatus = await seedDatabase(false);
+  console.log(
+    `[Twiggy Firestore] Ready (${seedStatus.restaurants} restaurants, ${seedStatus.dishes} dishes, seeded=${seedStatus.seeded})`
+  );
+  await ensureCatalogueLoaded();
+  startOrderSimulator();
+
+  app.listen(PORT, () => {
+    console.log(`[Twiggy Genie] Server listening on http://localhost:${PORT}`);
+    console.log(`[Twiggy MCP]   Streamable HTTP endpoint: http://localhost:${PORT}/mcp`);
+    console.log(`[Twiggy Eval]  Token endpoint: POST http://localhost:${PORT}/api/eval/token`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('[Twiggy Boot Failed]', err instanceof Error ? err.message : err);
+  process.exit(1);
 });

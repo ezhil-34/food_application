@@ -1,5 +1,6 @@
 export type Diet = 'veg' | 'jain' | 'eggetarian' | 'nonveg';
 export type VegType = 'veg' | 'egg' | 'nonveg';
+export type UserRole = 'user' | 'hotel';
 export type OrderStatus =
   | 'PLACED'
   | 'ACCEPTED'
@@ -12,6 +13,8 @@ export interface User {
   id: string;
   email: string;
   name: string;
+  role: UserRole;
+  restaurant_id?: string | null;
   city: string;
   address: string;
   lat: number;
@@ -107,6 +110,7 @@ export interface StatusEvent {
 export interface OrderView {
   id: string;
   user_id: string;
+  user_name?: string;
   restaurant_id: string;
   restaurant_name: string;
   items: Array<{
@@ -127,6 +131,61 @@ export interface OrderView {
   confirmation_id: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface HotelChatMessage {
+  id: string;
+  restaurant_id: string;
+  restaurant_name?: string;
+  user_id: string;
+  user_name: string;
+  sender_role: UserRole;
+  text: string;
+  created_at: string;
+}
+
+export interface GroupOrderItem {
+  id: string;
+  dish_id: string;
+  name: string;
+  unit_price: number;
+  quantity: number;
+  added_by: string;
+  veg_type: VegType;
+  jain_friendly: boolean;
+  spice_level: number;
+  allergens: string[];
+  prep_minutes: number;
+}
+
+export interface GroupOrder {
+  id: string;
+  host_user_id: string;
+  host_name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  city: string;
+  status: 'OPEN' | 'LOCKED' | 'PLACED';
+  participants: Array<{ name: string; joined_at: string }>;
+  items: GroupOrderItem[];
+  subtotal: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WeatherSuggestion {
+  city: string;
+  temperature_c: number | null;
+  condition: string;
+  is_rainy: boolean;
+  is_hot: boolean;
+  is_cool: boolean;
+  time_slot: 'breakfast' | 'lunch' | 'evening_snack' | 'dinner' | 'late_night';
+  headline: string;
+  reason: string;
+  source: 'open-meteo' | 'time-of-day';
+  recommended_cuisines: string[];
+  dishes: DishView[];
 }
 
 export interface ToolCallTrace {

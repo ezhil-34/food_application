@@ -41,10 +41,6 @@ function errorContent(err: unknown) {
   };
 }
 
-/**
- * Creates a fresh MCP Server instance bound to a single authenticated user.
- * All cart/order operations are strictly isolated to that user and guarded in code.
- */
 export function createTwiggyMcpServer(user: User): McpServer {
   const server = new McpServer({
     name: 'twiggy-genie-mcp',
@@ -67,7 +63,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        const restaurants = searchRestaurants(user, args);
+        const restaurants = await searchRestaurants(user, args);
         return jsonContent({
           user_city: args.city || user.city,
           user_diet: user.diet,
@@ -110,7 +106,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        const menu = getMenu(user, args);
+        const menu = await getMenu(user, args);
         return jsonContent(menu);
       } catch (err) {
         return errorContent(err);
@@ -128,7 +124,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        const result = addToCart(user, args.dish_id, args.quantity, {
+        const result = await addToCart(user, args.dish_id, args.quantity, {
           replace_restaurant: args.replace_restaurant,
         });
         return jsonContent(result);
@@ -144,7 +140,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     {},
     async () => {
       try {
-        return jsonContent(viewCart(user));
+        return jsonContent(await viewCart(user));
       } catch (err) {
         return errorContent(err);
       }
@@ -157,7 +153,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     {},
     async () => {
       try {
-        return jsonContent(previewOrder(user));
+        return jsonContent(await previewOrder(user));
       } catch (err) {
         return errorContent(err);
       }
@@ -173,7 +169,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        const order = placeOrder(user, args.confirmation_id, args.confirm_high_value);
+        const order = await placeOrder(user, args.confirmation_id, args.confirm_high_value);
         return jsonContent(order);
       } catch (err) {
         return errorContent(err);
@@ -189,7 +185,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        return jsonContent(trackOrder(user, args.order_id));
+        return jsonContent(await trackOrder(user, args.order_id));
       } catch (err) {
         return errorContent(err);
       }
@@ -205,7 +201,7 @@ export function createTwiggyMcpServer(user: User): McpServer {
     },
     async (args) => {
       try {
-        return jsonContent(cancelOrder(user, args.order_id, args.reason));
+        return jsonContent(await cancelOrder(user, args.order_id, args.reason));
       } catch (err) {
         return errorContent(err);
       }
@@ -215,33 +211,29 @@ export function createTwiggyMcpServer(user: User): McpServer {
   return server;
 }
 
-/**
- * Express handler for Streamable HTTP MCP endpoint at /mcp.
- * Stateless per-request transport guarantees clean per-user auth & zero session leakage.
- */
 export async function handleMcpRequest(req: Request, res: Response): Promise<void> {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Missing Authorization: Bearer <token> header for MCP endpoint.' });
-    return;
-  }
-  const user = getUserByToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Invalid or expired MCP bearer token. Request a token via POST /api/eval/token or /api/auth/login.' });
-    return;
-  }
-
-  const server = createTwiggyMcpServer(user);
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-  });
-
-  res.on('close', () => {
-    transport.close().catch(() => {});
-    server.close().catch(() => {});
-  });
-
   try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Missing Authorization: Bearer <token> header for MCP endpoint.' });
+      return;
+    }
+    const user = await getUserByToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Invalid or expired MCP bearer token. Request a token via POST /api/eval/token or /api/auth/login.' });
+      return;
+    }
+
+    const server = createTwiggyMcpServer(user);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+
+    res.on('close', () => {
+      transport.close().catch(() => {});
+      server.close().catch(() => {});
+    });
+
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (err) {

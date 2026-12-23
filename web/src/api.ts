@@ -1,4 +1,21 @@
-import type { Cart, ChatMessage, Diet, Dish, Order, OrderPreview, Restaurant, User } from './types';
+import type {
+  Cart,
+  ChatMessage,
+  Diet,
+  Dish,
+  GroupOrder,
+  HotelChatMessage,
+  HotelChatThread,
+  MetaInfo,
+  Order,
+  OrderPreview,
+  OrderStatus,
+  Restaurant,
+  User,
+  UserRole,
+  VegType,
+  WeatherSuggestion,
+} from './types';
 
 const TOKEN_KEY = 'twiggy_token';
 
@@ -28,10 +45,14 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
 }
 
 export const api = {
+  getMeta: () => apiFetch<MetaInfo>('/api/meta'),
+
   signup: (payload: {
     email: string;
     password: string;
     name: string;
+    role: UserRole;
+    restaurant_id?: string | null;
     city: string;
     diet: Diet;
     allergens: string[];
@@ -53,6 +74,8 @@ export const api = {
     apiFetch<{ usuals: Array<{ restaurant_id: string; restaurant_name: string; dish_id: string; dish_name: string; count: number }> }>(
       '/api/profile/usuals'
     ),
+
+  getSuggestions: () => apiFetch<WeatherSuggestion>('/api/suggestions'),
 
   createEvalToken: (profile: { diet: Diet; allergens: string[]; city: string; budget: number }) =>
     apiFetch<{ token: string; user: User }>('/api/eval/token', { method: 'POST', body: JSON.stringify(profile) }),
@@ -102,6 +125,87 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
 
+  // Hotel Partner Dashboard
+  getHotelDashboard: () =>
+    apiFetch<{
+      restaurant: Restaurant;
+      dishes: Dish[];
+      orders: Order[];
+      chats: HotelChatThread[];
+      stats: { total_orders: number; active_orders: number; revenue: number; rating: number };
+    }>('/api/hotel/dashboard'),
+
+  setHotelStatus: (is_open: boolean) =>
+    apiFetch<{ restaurant: Restaurant }>('/api/hotel/status', {
+      method: 'PATCH',
+      body: JSON.stringify({ is_open }),
+    }),
+
+  updateHotelOrderStatus: (orderId: string, status: OrderStatus, note?: string) =>
+    apiFetch<{ order: Order }>(`/api/hotel/orders/${orderId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, note }),
+    }),
+
+  addHotelDish: (input: {
+    name: string;
+    veg_type: VegType;
+    jain_friendly: boolean;
+    spice_level: number;
+    allergens: string[];
+    price: number;
+    prep_minutes: number;
+  }) =>
+    apiFetch<{ dish: Dish }>('/api/hotel/menu', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  // Real-time Hotel <-> Customer Chat
+  getHotelChatThreads: () => apiFetch<{ threads: HotelChatThread[] }>('/api/hotel-chat/threads'),
+
+  getHotelChatMessages: (restaurantId: string, userId?: string) => {
+    const qs = userId ? `?user_id=${encodeURIComponent(userId)}` : '';
+    return apiFetch<{ messages: HotelChatMessage[] }>(`/api/hotel-chat/${restaurantId}${qs}`);
+  },
+
+  sendHotelChatMessage: (restaurantId: string, text: string, user_id?: string, user_name?: string) =>
+    apiFetch<{ message: HotelChatMessage }>(`/api/hotel-chat/${restaurantId}`, {
+      method: 'POST',
+      body: JSON.stringify({ text, user_id, user_name }),
+    }),
+
+  // Group Orders (Shared Link)
+  getGroups: () => apiFetch<{ groups: GroupOrder[] }>('/api/groups'),
+
+  createGroup: (restaurant_id: string) =>
+    apiFetch<{ group: GroupOrder }>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ restaurant_id }),
+    }),
+
+  getGroupPublic: (groupId: string) =>
+    apiFetch<{ group: GroupOrder; restaurant: Restaurant; dishes: Dish[] }>(`/api/groups/${groupId}`),
+
+  addGroupItem: (groupId: string, dish_id: string, quantity: number, added_by: string) =>
+    apiFetch<{ group: GroupOrder }>(`/api/groups/${groupId}/items`, {
+      method: 'POST',
+      body: JSON.stringify({ dish_id, quantity, added_by }),
+    }),
+
+  updateGroupItemQty: (groupId: string, itemId: string, quantity: number) =>
+    apiFetch<{ group: GroupOrder }>(`/api/groups/${groupId}/items/${itemId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ quantity }),
+    }),
+
+  checkoutGroup: (groupId: string) =>
+    apiFetch<{ preview: OrderPreview; skipped: Array<{ name: string; added_by: string; reason: string }>; group_id: string }>(
+      `/api/groups/${groupId}/checkout`,
+      { method: 'POST' }
+    ),
+
+  // Genie Chat
   getChatHistory: () => apiFetch<{ messages: ChatMessage[] }>('/api/chat/history'),
 
   clearChatHistory: () => apiFetch<{ ok: boolean }>('/api/chat/history', { method: 'DELETE' }),

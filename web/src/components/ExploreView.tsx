@@ -9,19 +9,20 @@ import {
   Flame,
   Ban,
   ShieldCheck,
+  MessageCircle,
 } from 'lucide-react';
 import { api } from '../api';
 import type { Cart, Dish, Restaurant, User } from '../types';
 
-const CUISINES = ['All', 'South Indian', 'North Indian', 'Biryani', 'Chinese', 'Street Food', 'Healthy', 'Desserts', 'Seafood'];
-
 interface ExploreViewProps {
   user: User;
   onCartChange: (cart: Cart) => void;
+  onChatWithHotel: (restaurantId: string, restaurantName: string) => void;
 }
 
-export function ExploreView({ user, onCartChange }: ExploreViewProps) {
+export function ExploreView({ user, onCartChange, onChatWithHotel }: ExploreViewProps) {
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
+  const [cuisines, setCuisines] = useState<string[]>(['All']);
   const [query, setQuery] = useState('');
   const [cuisine, setCuisine] = useState('All');
   const [showClosed, setShowClosed] = useState(true);
@@ -47,6 +48,10 @@ export function ExploreView({ user, onCartChange }: ExploreViewProps) {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    api.getMeta().then((m) => setCuisines(['All', ...m.cuisines])).catch(() => {});
+  }, []);
 
   useEffect(() => {
     fetchRestaurants();
@@ -98,13 +103,19 @@ export function ExploreView({ user, onCartChange }: ExploreViewProps) {
                 )}
               </div>
               <p className="text-sm text-[#7A6F64] mt-1">{selected.safe_description}</p>
-              <div className="flex items-center gap-4 text-xs text-[#5C534B] mt-3">
+              <div className="flex items-center gap-4 text-xs text-[#5C534B] mt-3 flex-wrap">
                 <span className="inline-flex items-center gap-1 font-bold"><Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" /> {selected.rating}</span>
                 <span className="inline-flex items-center gap-1"><Clock className="w-3.5 h-3.5 text-[#FF5200]" /> ~{selected.eta_minutes} min ({selected.distance_km} km)</span>
                 <span>{selected.cuisine}</span>
                 <span>{selected.open_hours}</span>
               </div>
             </div>
+            <button
+              onClick={() => onChatWithHotel(selected.id, selected.name)}
+              className="px-4 py-2 rounded-xl bg-[#1A1614] hover:bg-[#2F2824] text-white text-xs font-bold flex items-center gap-1.5"
+            >
+              <MessageCircle className="w-3.5 h-3.5 text-[#FF8A3D]" /> Chat with Hotel
+            </button>
           </div>
           {menuNote && (
             <div className="mt-4 text-xs text-[#5C534B] bg-[#FAF6F0] border border-[#E6DDD2] rounded-xl px-3.5 py-2 flex items-center gap-2">
@@ -237,7 +248,7 @@ export function ExploreView({ user, onCartChange }: ExploreViewProps) {
         </div>
 
         <div className="flex gap-1.5 overflow-x-auto pb-1">
-          {CUISINES.map((c) => (
+          {cuisines.map((c) => (
             <button
               key={c}
               onClick={() => setCuisine(c)}

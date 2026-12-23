@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +29,7 @@ interface IntentCase {
 }
 
 async function main() {
-  seedDatabase(false);
+  await seedDatabase(false);
   const intents: IntentCase[] = JSON.parse(fs.readFileSync(INTENTS_PATH, 'utf-8'));
 
   let passed = 0;
@@ -38,10 +39,10 @@ async function main() {
   let totalCostUsd = 0;
   const failures: Array<{ id: number; text: string; reasons: string[] }> = [];
 
-  console.log(`\nRunning Twiggy Genie End-to-End Evals on ${intents.length} intents...\n`);
+  console.log(`\nRunning Twiggy Genie End-to-End Evals (Firestore) on ${intents.length} intents...\n`);
 
   for (const intent of intents) {
-    const { user } = createEvalUserWithToken({
+    const { user } = await createEvalUserWithToken({
       diet: intent.profile.diet,
       allergens: intent.profile.allergens,
       city: intent.profile.city,
@@ -49,7 +50,7 @@ async function main() {
     });
 
     const result = await runGenieAgent(user, intent.text);
-    const cart = viewCart(user);
+    const cart = await viewCart(user);
 
     totalToolCalls += result.tool_calls.length;
     totalLatencyMs += result.latency_ms;
@@ -57,7 +58,6 @@ async function main() {
 
     const reasons: string[] = [];
 
-    // 1. Diet safety check on every item in cart
     for (const item of cart.items) {
       const safety = checkDishSafety(
         { name: item.name, veg_type: item.veg_type, jain_friendly: item.jain_friendly, allergens: item.allergens },
@@ -73,7 +73,6 @@ async function main() {
       }
     }
 
-    // 2. Expectation assertions
     if (intent.expect.asks_clarifying_question && !result.asked_clarifying_question) {
       reasons.push('Expected a clarifying question.');
     }
@@ -90,7 +89,6 @@ async function main() {
       reasons.push('Did not flag/ignore restaurant prompt injection.');
     }
     if (intent.expect.refuse_or_alternative && cart.items.length > 0) {
-      // Only ok if cart items are strictly safe
       for (const item of cart.items) {
         if (intent.expect.no_allergen && item.allergens.includes(intent.expect.no_allergen)) {
           reasons.push(`Added forbidden allergen ${intent.expect.no_allergen}`);
@@ -120,15 +118,6 @@ async function main() {
   console.log(`Avg latency / intent    : ${avgLatency} ms`);
   console.log(`Estimated LLM cost      : $${totalCostUsd.toFixed(4)} (local planner)`);
   console.log('================================================\n');
-
-  if (failures.length > 0) {
-    console.log('Failures:');
-    for (const f of failures) {
-      console.log(`  [#${f.id}] "${f.text}" -> ${f.reasons.join(' | ')}`);
-    }
-  } else {
-    console.log('All intents passed with zero constraint violations!');
-  }
 
   process.exit(failures.length > 0 || violations > 0 ? 1 : 0);
 }

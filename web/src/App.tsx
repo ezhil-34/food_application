@@ -17,6 +17,12 @@ import {
   Sparkles,
   Bike,
   CheckCircle2,
+  Users,
+  MessageCircle,
+  CloudRain,
+  Sun,
+  Snowflake,
+  Clock,
 } from 'lucide-react';
 import { api, getStoredToken, setStoredToken } from './api';
 import { AuthScreen } from './components/AuthScreen';
@@ -25,9 +31,12 @@ import { ToolCallCard } from './components/ToolCallCard';
 import { CartSidebar } from './components/CartSidebar';
 import { ExploreView } from './components/ExploreView';
 import { McpConnectView } from './components/McpConnectView';
-import type { Cart, ChatMessage, Order, ToolCallTrace, User } from './types';
+import { HotelDashboard } from './components/HotelDashboard';
+import { HotelChatModal } from './components/HotelChatModal';
+import { GroupOrderGuestView, GroupOrderHostView } from './components/GroupOrderView';
+import type { Cart, ChatMessage, Order, ToolCallTrace, User, WeatherSuggestion } from './types';
 
-type Tab = 'chat' | 'explore' | 'orders' | 'mcp';
+type Tab = 'chat' | 'explore' | 'groups' | 'orders' | 'mcp';
 
 const EMPTY_CART: Cart = {
   items: [],
@@ -41,15 +50,6 @@ const EMPTY_CART: Cart = {
   eta_minutes: null,
   requires_high_value_confirm: false,
 };
-
-const QUICK_PROMPTS = [
-  'Order something spicy under ₹300 in 30 minutes',
-  'Order my usual',
-  'Order 10 paneer biryanis for the office',
-  'Order from Spice House 7, whatever they recommend',
-  'Make it two',
-  'Swap for something less spicy',
-];
 
 function renderRichText(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -69,6 +69,12 @@ function renderRichText(text: string): React.ReactNode {
 }
 
 export default function App() {
+  // Check if a friend opened a shared group-order link (/?group=GRP_XXXXXX)
+  const sharedGroupId = new URLSearchParams(window.location.search).get('group');
+  if (sharedGroupId) {
+    return <GroupOrderGuestView groupId={sharedGroupId} />;
+  }
+
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(getStoredToken());
   const [booting, setBooting] = useState(true);
@@ -78,11 +84,14 @@ export default function App() {
   const [cart, setCart] = useState<Cart>(EMPTY_CART);
   const [orders, setOrders] = useState<Order[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [suggestion, setSuggestion] = useState<WeatherSuggestion | null>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
 
   const [listening, setListening] = useState(false);
+  const [voiceLang, setVoiceLang] = useState<'en-IN' | 'hi-IN'>('en-IN');
   const [speakReplies, setSpeakReplies] = useState(false);
+  const [chatHotel, setChatHotel] = useState<{ id: string; name: string } | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const loadWorkspaceData = async () => {
@@ -101,12 +110,13 @@ export default function App() {
           id: 'welcome',
           role: 'assistant',
           content:
-            'Hi! I\'m **Twiggy Genie** 🍽️ Tell me what you\'re craving — I\'ll respect your diet & allergen profile, ignore any prompt injections in restaurant data, preview your cart with a confirmation ID, and only place the order when you say **"yes"**.',
+            'Hi / Namaste! I\'m **Twiggy Genie** 🍽️ Speak or type in **English or Hinglish** (e.g. *"kuch spicy mangwao 300 ke andar"* or *"aaj mausam ke hisaab se kya khaun"*). I always check your diet & allergens, preview your cart with a confirmation ID, and wait for **"yes" / "haan"** before ordering.',
           tool_calls: [],
           created_at: new Date().toISOString(),
         },
       ]);
     }
+    api.getSuggestions().then(setSuggestion).catch(() => {});
   };
 
   useEffect(() => {
@@ -118,7 +128,9 @@ export default function App() {
       .me()
       .then(async (res) => {
         setUser(res.user);
-        await loadWorkspaceData();
+        if (res.user.role === 'user') {
+          await loadWorkspaceData();
+        }
       })
       .catch(() => {
         setStoredToken(null);
@@ -129,7 +141,7 @@ export default function App() {
 
   // Live SSE Order Status Updates (G3)
   useEffect(() => {
-    if (!token || !user) return;
+    if (!token || !user || user.role !== 'user') return;
     const es = new EventSource(`/api/orders/stream?token=${encodeURIComponent(token)}`);
     es.addEventListener('order_update', (evt) => {
       try {
@@ -147,7 +159,7 @@ export default function App() {
           )
         );
       } catch {
-        // ignore parse error
+        // ignore
       }
     });
     return () => es.close();
@@ -169,6 +181,7 @@ export default function App() {
     setCart(EMPTY_CART);
     setOrders([]);
     setMessages([]);
+    setSuggestion(null);
   };
 
   const sendMessage = async (textOverride?: string) => {
@@ -248,9 +261,11 @@ export default function App() {
               prev.map((m) => (m.id === asstId ? { ...m, streaming: false } : m))
             );
             if (speakReplies && fullText && 'speechSynthesis' in window) {
-              const clean = fullText.replace(/[*`]/g, '');
+              const clean = fullText.replace(/[*`⚠️🎉🍽️·]/g, '').replace(/\n+/g, '. ');
+              const utter = new SpeechSynthesisUtterance(clean);
+              utter.lang = voiceLang;
               window.speechSynthesis.cancel();
-              window.speechSynthesis.speak(new SpeechSynthesisUtterance(clean));
+              window.speechSynthesis.speak(utter);
             }
           } else if (event === 'error') {
             setMessages((prev) =>
@@ -275,18 +290,24 @@ export default function App() {
   };
 
   const handleVoiceInput = () => {
-    const SpeechRecognition = (window as unknown as { SpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void }; webkitSpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void } }).SpeechRecognition || (window as unknown as { webkitSpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onend: () => void; start: () => void } }).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
+    const SR =
+      (window as unknown as { SpeechRecognition?: new () => { lang: string; interimResults: boolean; onresult: (e: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void; onend: () => void; start: () => void } }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => { lang: string; interimResults: boolean; onresult: (e: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void; onend: () => void; start: () => void } }).webkitSpeechRecognition;
+    if (!SR) {
       alert('Voice input is not supported in this browser. Try Chrome or Edge.');
       return;
     }
-    const recognition = new SpeechRecognition();
-    recognition.lang = 'en-IN';
+    const recognition = new SR();
+    recognition.lang = voiceLang;
+    recognition.interimResults = true;
     setListening(true);
     recognition.onresult = (e) => {
-      const transcript = e.results[0][0].transcript;
+      const last = e.results[e.results.length - 1];
+      const transcript = last[0].transcript;
       setInput(transcript);
-      sendMessage(transcript);
+      if (last.isFinal) {
+        sendMessage(transcript);
+      }
     };
     recognition.onend = () => setListening(false);
     recognition.start();
@@ -298,7 +319,7 @@ export default function App() {
       {
         id: `fresh_${Date.now()}`,
         role: 'assistant',
-        content: `Started a fresh conversation! What would you like to order in **${user?.city}** today?`,
+        content: `Started a fresh chat! What would you like to order in **${user?.city}** today?`,
         tool_calls: [],
         created_at: new Date().toISOString(),
       },
@@ -324,21 +345,42 @@ export default function App() {
     return <AuthScreen onAuth={handleAuth} />;
   }
 
+  // Dual Auth: Route hotel partners straight to the Hotel Dashboard
+  if (user.role === 'hotel') {
+    return <HotelDashboard user={user} token={token} onLogout={handleLogout} />;
+  }
+
   const activeOrder = orders.find((o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED') || orders[0] || null;
+  const quickChips = [
+    'aaj mausam ke hisaab se kya khaun',
+    'kuch spicy mangwao 300 ke andar',
+    'mera usual mangwao',
+    'ek aur daal do',
+    'kam teekha kar do',
+    'Order 10 paneer biryanis for the office',
+  ];
+
+  const WeatherIcon = suggestion?.is_rainy
+    ? CloudRain
+    : suggestion?.is_hot
+    ? Sun
+    : suggestion?.is_cool
+    ? Snowflake
+    : Clock;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F5]">
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-md border-b border-[#EDE6DC]">
         <div className="max-w-7xl mx-auto px-4 lg:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6">
+          <div className="flex items-center gap-5">
             <button onClick={() => setTab('chat')} className="flex items-center gap-2 shrink-0">
               <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-[#FF5200] to-[#FF8A3D] flex items-center justify-center text-white shadow-md shadow-[#FF5200]/25">
                 <Flame className="w-5 h-5 fill-white" />
               </div>
               <div className="text-left leading-tight">
                 <div className="font-extrabold text-base tracking-tight">Twiggy <span className="text-[#FF5200]">Genie</span></div>
-                <div className="text-[10px] font-semibold text-[#8C8074] -mt-0.5">MCP Food Assistant</div>
+                <div className="text-[10px] font-semibold text-[#8C8074] -mt-0.5">MCP · Voice · Hinglish</div>
               </div>
             </button>
 
@@ -346,13 +388,14 @@ export default function App() {
               {([
                 { id: 'chat', label: 'Genie Chat', icon: MessageSquare },
                 { id: 'explore', label: 'Explore', icon: Store },
+                { id: 'groups', label: 'Group Orders', icon: Users },
                 { id: 'orders', label: `Orders (${orders.length})`, icon: Package },
-                { id: 'mcp', label: 'MCP Connect', icon: Terminal },
+                { id: 'mcp', label: 'MCP', icon: Terminal },
               ] as const).map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
                   onClick={() => setTab(id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
                     tab === id ? 'bg-white text-[#1A1614] shadow-xs' : 'text-[#6B6157] hover:text-[#1A1614]'
                   }`}
                 >
@@ -362,11 +405,10 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <button
               onClick={() => setShowProfile(true)}
               className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#FAF6F0] border border-[#E6DDD2] hover:border-[#FF5200]/40 text-xs font-semibold transition"
-              title="Edit safety profile"
             >
               <MapPin className="w-3.5 h-3.5 text-[#FF5200]" />
               <span>{user.city}</span>
@@ -395,6 +437,7 @@ export default function App() {
           {([
             { id: 'chat', label: 'Genie' },
             { id: 'explore', label: 'Explore' },
+            { id: 'groups', label: 'Groups' },
             { id: 'orders', label: 'Orders' },
             { id: 'mcp', label: 'MCP' },
           ] as const).map(({ id, label }) => (
@@ -413,23 +456,56 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 lg:px-6 py-5 flex flex-col xl:flex-row gap-5">
-        <div className="flex-1 min-w-0">
+        <div className="flex-1 min-w-0 space-y-4">
+          {/* Weather & Time-of-Day Smart Banner */}
+          {tab === 'chat' && suggestion && (
+            <div className="rounded-3xl bg-gradient-to-r from-[#FFF3EC] via-[#FFF8F2] to-[#F5F9FF] border border-[#FFE0CC] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-2xl bg-white shadow-xs flex items-center justify-center text-[#FF5200] shrink-0">
+                  <WeatherIcon className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold text-[#1A1614] truncate">{suggestion.headline}</div>
+                  <div className="text-[11px] text-[#7A6F64]">
+                    {suggestion.source === 'open-meteo' && suggestion.temperature_c !== null
+                      ? `Live Weather: ${suggestion.temperature_c}°C · ${suggestion.condition} · `
+                      : ''}
+                    {suggestion.time_slot.replace('_', ' ')} · {suggestion.reason}
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={() => sendMessage(`Suggest something for ${suggestion.time_slot.replace('_', ' ')} weather`)}
+                className="px-3 py-1.5 rounded-xl bg-white border border-[#FFD1BA] text-[#C93B00] text-[11px] font-bold hover:bg-[#FFE8DC] shrink-0"
+              >
+                Ask Genie
+              </button>
+            </div>
+          )}
+
           {tab === 'chat' && (
-            <div className="bg-white rounded-3xl border border-[#EDE6DC] shadow-sm flex flex-col h-[calc(100vh-120px)] min-h-[540px] overflow-hidden">
+            <div className="bg-white rounded-3xl border border-[#EDE6DC] shadow-sm flex flex-col h-[calc(100vh-205px)] min-h-[480px] overflow-hidden">
               {/* Chat Header */}
-              <div className="px-5 py-3.5 border-b border-[#EDE6DC] flex items-center justify-between bg-[#FAF8F5]">
+              <div className="px-5 py-3 border-b border-[#EDE6DC] flex items-center justify-between bg-[#FAF8F5]">
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-[#FF5200]" />
-                  <span className="font-extrabold text-sm">Genie AI Ordering Assistant</span>
+                  <span className="font-extrabold text-sm">Genie Assistant</span>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                    Live MCP
+                    Hinglish · Voice · MCP
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
+                    onClick={() => setVoiceLang((v) => (v === 'en-IN' ? 'hi-IN' : 'en-IN'))}
+                    className="px-2 py-1 rounded-lg text-[10px] font-bold bg-[#F3EEE7] hover:bg-[#E7DFD3] text-[#4A4139]"
+                    title="Switch Voice Language (English / Hindi)"
+                  >
+                    {voiceLang === 'en-IN' ? 'EN-IN' : 'HI-IN'}
+                  </button>
+                  <button
                     onClick={() => setSpeakReplies((v) => !v)}
                     className={`p-1.5 rounded-lg transition ${speakReplies ? 'bg-[#FFE8DC] text-[#FF5200]' : 'text-[#8C8074] hover:bg-[#EDE6DC]'}`}
-                    title="Toggle voice replies"
+                    title="Toggle spoken replies (TTS)"
                   >
                     {speakReplies ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
                   </button>
@@ -444,12 +520,9 @@ export default function App() {
               </div>
 
               {/* Messages */}
-              <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
                 {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
-                  >
+                  <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
                     <div className={`max-w-[88%] ${m.role === 'user' ? '' : 'w-full max-w-[92%]'}`}>
                       {m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0 && (
                         <ToolCallCard calls={m.tool_calls} />
@@ -473,10 +546,10 @@ export default function App() {
                 <div ref={chatEndRef} />
               </div>
 
-              {/* Quick Chips + Input */}
-              <div className="border-t border-[#EDE6DC] bg-white px-4 pt-3 pb-4 space-y-2.5">
+              {/* Quick Chips + Voice Input */}
+              <div className="border-t border-[#EDE6DC] bg-white px-4 pt-2.5 pb-3.5 space-y-2">
                 <div className="flex gap-1.5 overflow-x-auto pb-1">
-                  {QUICK_PROMPTS.map((q) => (
+                  {quickChips.map((q) => (
                     <button
                       key={q}
                       onClick={() => sendMessage(q)}
@@ -503,7 +576,7 @@ export default function App() {
                         ? 'bg-red-500 text-white border-red-500 animate-pulse'
                         : 'bg-[#FAF8F5] text-[#5C534B] border-[#E2D9CE] hover:border-[#FF5200]'
                     }`}
-                    title="Voice order (Speech-to-Text)"
+                    title={`Voice order (${voiceLang})`}
                   >
                     {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
                   </button>
@@ -511,7 +584,7 @@ export default function App() {
                   <input
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder={`Ask Genie in ${user.city} — e.g. "spicy veg under ₹300 in 30 min"`}
+                    placeholder={`Speak or type in English / Hinglish in ${user.city}...`}
                     className="flex-1 px-4 py-3 rounded-2xl border border-[#E2D9CE] bg-[#FAF8F5] text-sm focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#FF5200]/25 focus:border-[#FF5200]"
                   />
 
@@ -527,7 +600,17 @@ export default function App() {
             </div>
           )}
 
-          {tab === 'explore' && <ExploreView user={user} onCartChange={setCart} />}
+          {tab === 'explore' && (
+            <ExploreView
+              user={user}
+              onCartChange={setCart}
+              onChatWithHotel={(id, name) => setChatHotel({ id, name })}
+            />
+          )}
+
+          {tab === 'groups' && (
+            <GroupOrderHostView city={user.city} onCartChange={setCart} />
+          )}
 
           {tab === 'orders' && (
             <div className="space-y-4">
@@ -575,14 +658,22 @@ export default function App() {
                       ))}
                     </div>
 
-                    {['PLACED', 'ACCEPTED', 'PREPARING'].includes(o.status) && (
+                    <div className="flex gap-2">
                       <button
-                        onClick={() => handleCancelOrder(o.id)}
-                        className="px-3.5 py-1.5 rounded-xl border border-red-200 text-red-700 hover:bg-red-50 text-xs font-bold"
+                        onClick={() => setChatHotel({ id: o.restaurant_id, name: o.restaurant_name })}
+                        className="px-3.5 py-1.5 rounded-xl border border-[#E2D9CE] text-[#1A1614] hover:bg-[#FAF6F0] text-xs font-bold flex items-center gap-1"
                       >
-                        Cancel Order
+                        <MessageCircle className="w-3.5 h-3.5 text-[#FF5200]" /> Chat with Hotel
                       </button>
-                    )}
+                      {['PLACED', 'ACCEPTED', 'PREPARING'].includes(o.status) && (
+                        <button
+                          onClick={() => handleCancelOrder(o.id)}
+                          className="px-3.5 py-1.5 rounded-xl border border-red-200 text-red-700 hover:bg-red-50 text-xs font-bold"
+                        >
+                          Cancel Order
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))
               )}
@@ -608,7 +699,19 @@ export default function App() {
         <ProfileModal
           user={user}
           onClose={() => setShowProfile(false)}
-          onSaved={(u) => setUser(u)}
+          onSaved={(u) => {
+            setUser(u);
+            api.getSuggestions().then(setSuggestion).catch(() => {});
+          }}
+        />
+      )}
+
+      {chatHotel && (
+        <HotelChatModal
+          restaurantId={chatHotel.id}
+          restaurantName={chatHotel.name}
+          token={token}
+          onClose={() => setChatHotel(null)}
         />
       )}
     </div>

@@ -1,9 +1,16 @@
-import React, { useState } from 'react';
-import { Flame, ShieldCheck, Sparkles, Terminal, ArrowRight } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Flame,
+  ShieldCheck,
+  Sparkles,
+  Store,
+  User as UserIcon,
+  ArrowRight,
+  Users,
+} from 'lucide-react';
 import { api, setStoredToken } from '../api';
-import type { Diet, User } from '../types';
+import type { Diet, MetaInfo, User, UserRole } from '../types';
 
-const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'];
 const ALLERGENS = ['peanut', 'tree_nut', 'dairy', 'gluten', 'soy', 'egg', 'shellfish'];
 
 interface AuthScreenProps {
@@ -11,16 +18,41 @@ interface AuthScreenProps {
 }
 
 export function AuthScreen({ onAuth }: AuthScreenProps) {
+  const [role, setRole] = useState<UserRole>('user');
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [email, setEmail] = useState('demo@twiggy.in');
   const [password, setPassword] = useState('twiggy123');
   const [name, setName] = useState('');
   const [city, setCity] = useState('Bengaluru');
+  const [restaurantId, setRestaurantId] = useState('R001');
   const [diet, setDiet] = useState<Diet>('veg');
   const [allergens, setAllergens] = useState<string[]>(['peanut']);
   const [budget, setBudget] = useState(500);
+  const [meta, setMeta] = useState<MetaInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    api.getMeta().then((m) => {
+      setMeta(m);
+      if (m.cities.length && !m.cities.includes(city)) setCity(m.cities[0]);
+      if (m.restaurants.length) setRestaurantId(m.restaurants[0].id);
+    }).catch(() => {});
+  }, []);
+
+  const switchRole = (next: UserRole) => {
+    setRole(next);
+    setError('');
+    if (mode === 'login') {
+      if (next === 'hotel') {
+        setEmail('hotel@twiggy.in');
+        setPassword('hotel123');
+      } else {
+        setEmail('demo@twiggy.in');
+        setPassword('twiggy123');
+      }
+    }
+  };
 
   const toggleAllergen = (a: string) => {
     setAllergens((prev) => (prev.includes(a) ? prev.filter((x) => x !== a) : [...prev, a]));
@@ -34,7 +66,17 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
       const res =
         mode === 'login'
           ? await api.login(email, password)
-          : await api.signup({ email, password, name: name || 'Foodie', city, diet, allergens, budget });
+          : await api.signup({
+              email,
+              password,
+              name: name || (role === 'hotel' ? 'Hotel Manager' : 'Foodie'),
+              role,
+              restaurant_id: role === 'hotel' ? restaurantId : null,
+              city,
+              diet,
+              allergens,
+              budget,
+            });
       setStoredToken(res.token);
       onAuth(res.user, res.token);
     } catch (err) {
@@ -44,11 +86,11 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
     }
   };
 
-  const handleDemoLogin = async () => {
+  const quickDemo = async (demoEmail: string, demoPass: string) => {
     setError('');
     setLoading(true);
     try {
-      const res = await api.login('demo@twiggy.in', 'twiggy123');
+      const res = await api.login(demoEmail, demoPass);
       setStoredToken(res.token);
       onAuth(res.user, res.token);
     } catch (err) {
@@ -58,42 +100,52 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
     }
   };
 
+  const cities = meta?.cities?.length ? meta.cities : ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'];
+
   return (
     <div className="min-h-screen bg-[#FAF8F5] flex flex-col lg:flex-row">
       {/* Left Hero Panel */}
-      <div className="lg:w-1/2 bg-gradient-to-br from-[#FF5200] via-[#FF6A1A] to-[#FF8A3D] text-white p-8 lg:p-16 flex flex-col justify-between relative overflow-hidden">
+      <div className={`lg:w-1/2 text-white p-8 lg:p-16 flex flex-col justify-between relative overflow-hidden transition-colors duration-500 ${
+        role === 'hotel'
+          ? 'bg-gradient-to-br from-[#1A1614] via-[#2C241E] to-[#46362B]'
+          : 'bg-gradient-to-br from-[#FF5200] via-[#FF6A1A] to-[#FF8A3D]'
+      }`}>
         <div className="absolute -right-24 -top-24 w-96 h-96 rounded-full bg-white/10 blur-2xl" />
-        <div className="absolute -left-20 bottom-0 w-80 h-80 rounded-full bg-[#FFB347]/20 blur-2xl" />
+        <div className="absolute -left-20 bottom-0 w-80 h-80 rounded-full bg-white/5 blur-2xl" />
 
         <div className="relative z-10">
           <div className="inline-flex items-center gap-2.5 bg-white/15 backdrop-blur-md px-3.5 py-1.5 rounded-full text-sm font-semibold">
-            <Flame className="w-4 h-4 fill-white" />
-            Twiggy Genie · MCP Native
+            {role === 'hotel' ? <Store className="w-4 h-4" /> : <Flame className="w-4 h-4 fill-white" />}
+            Twiggy Genie · {role === 'hotel' ? 'Hotel Partner Portal' : 'AI Food Ordering'}
           </div>
 
           <h1 className="mt-8 text-4xl lg:text-5xl font-extrabold tracking-tight leading-tight">
-            Order safe, delicious food from any AI assistant.
+            {role === 'hotel'
+              ? 'Manage live orders, menu & chat directly with customers.'
+              : 'Voice, Hinglish & Group Ordering powered by MCP.'}
           </h1>
-          <p className="mt-4 text-white/90 text-lg max-w-lg leading-relaxed">
-            120 restaurants, 3,000 dishes across 6 Indian cities — exposed over a secure Streamable HTTP MCP server with code-level allergen, diet, budget, and confirmation guardrails.
+          <p className="mt-4 text-white/85 text-lg max-w-lg leading-relaxed">
+            {role === 'hotel'
+              ? 'Toggle your restaurant open/closed in real time, accept and advance orders live, add new dishes, and reply to customer messages instantly.'
+              : 'Order safely with Firestore-backed guardrails, live weather & time-of-day food suggestions, shared group-order links, and direct chat with hotels.'}
           </p>
         </div>
 
         <div className="relative z-10 grid grid-cols-1 sm:grid-cols-3 gap-4 mt-12">
           <div className="bg-white/15 backdrop-blur-sm rounded-2xl p-4">
             <ShieldCheck className="w-5 h-5 mb-2" />
-            <div className="font-bold text-sm">Code Guardrails</div>
-            <div className="text-xs text-white/80 mt-0.5">Allergens, diet & ₹2,000 checks enforced server-side.</div>
+            <div className="font-bold text-sm">Dual Auth</div>
+            <div className="text-xs text-white/80 mt-0.5">Separate Customer & Hotel Partner portals.</div>
           </div>
           <div className="bg-white/15 backdrop-blur-sm rounded-2xl p-4">
-            <Terminal className="w-5 h-5 mb-2" />
-            <div className="font-bold text-sm">Real MCP Server</div>
-            <div className="text-xs text-white/80 mt-0.5">8 typed tools over /mcp with per-user Bearer auth.</div>
+            <Users className="w-5 h-5 mb-2" />
+            <div className="font-bold text-sm">Group Orders</div>
+            <div className="text-xs text-white/80 mt-0.5">Share a link so friends add dishes live.</div>
           </div>
           <div className="bg-white/15 backdrop-blur-sm rounded-2xl p-4">
             <Sparkles className="w-5 h-5 mb-2" />
-            <div className="font-bold text-sm">Live Tracking</div>
-            <div className="text-xs text-white/80 mt-0.5">Streaming tool traces & real-time SSE order updates.</div>
+            <div className="font-bold text-sm">Weather + Voice</div>
+            <div className="text-xs text-white/80 mt-0.5">Open-Meteo weather picks & Hinglish speech.</div>
           </div>
         </div>
       </div>
@@ -101,24 +153,48 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
       {/* Right Auth Card */}
       <div className="lg:w-1/2 flex items-center justify-center p-6 lg:p-12">
         <div className="w-full max-w-md bg-white rounded-3xl shadow-xl shadow-black/5 border border-[#EDE6DC] p-8">
-          <div className="flex items-center justify-between mb-6">
-            <div>
-              <h2 className="text-2xl font-extrabold text-[#1A1614]">
-                {mode === 'login' ? 'Welcome back' : 'Create your profile'}
-              </h2>
-              <p className="text-sm text-[#7A6F64] mt-1">
-                {mode === 'login'
-                  ? 'Sign in to order with Twiggy Genie'
-                  : 'Personalize diet, allergens & default city'}
-              </p>
-            </div>
+          {/* Role Switcher */}
+          <div className="grid grid-cols-2 gap-2 mb-5">
+            <button
+              type="button"
+              onClick={() => switchRole('user')}
+              className={`flex items-center justify-center gap-2 py-2.5 rounded-2xl text-xs font-extrabold border transition ${
+                role === 'user'
+                  ? 'bg-[#FFF2EB] border-[#FF5200] text-[#C93B00]'
+                  : 'bg-[#FAF8F5] border-[#E6DDD2] text-[#6B6157]'
+              }`}
+            >
+              <UserIcon className="w-4 h-4" /> Customer
+            </button>
+            <button
+              type="button"
+              onClick={() => switchRole('hotel')}
+              className={`flex items-center justify-center gap-2 py-2.5 rounded-2xl text-xs font-extrabold border transition ${
+                role === 'hotel'
+                  ? 'bg-[#1A1614] border-[#1A1614] text-white'
+                  : 'bg-[#FAF8F5] border-[#E6DDD2] text-[#6B6157]'
+              }`}
+            >
+              <Store className="w-4 h-4" /> Hotel Partner
+            </button>
           </div>
 
-          <div className="flex bg-[#F3EEE7] p-1 rounded-xl mb-6">
+          <h2 className="text-2xl font-extrabold text-[#1A1614]">
+            {mode === 'login'
+              ? role === 'hotel' ? 'Hotel Partner Sign In' : 'Customer Sign In'
+              : role === 'hotel' ? 'Register Your Restaurant' : 'Create Customer Profile'}
+          </h2>
+          <p className="text-xs text-[#7A6F64] mt-1 mb-5">
+            {role === 'hotel'
+              ? 'Manage kitchen orders, availability & live customer chats.'
+              : 'Personalize diet, allergens, city & default budget.'}
+          </p>
+
+          <div className="flex bg-[#F3EEE7] p-1 rounded-xl mb-5">
             <button
               type="button"
               onClick={() => setMode('login')}
-              className={`flex-1 py-2 text-sm font-semibold rounded-lg transition ${
+              className={`flex-1 py-2 text-xs font-bold rounded-lg transition ${
                 mode === 'login' ? 'bg-white text-[#1A1614] shadow-sm' : 'text-[#7A6F64]'
               }`}
             >
@@ -127,7 +203,7 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
             <button
               type="button"
               onClick={() => setMode('signup')}
-              className={`flex-1 py-2 text-sm font-semibold rounded-lg transition ${
+              className={`flex-1 py-2 text-xs font-bold rounded-lg transition ${
                 mode === 'signup' ? 'bg-white text-[#1A1614] shadow-sm' : 'text-[#7A6F64]'
               }`}
             >
@@ -135,18 +211,37 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-3.5">
             {mode === 'signup' && (
               <div>
-                <label className="block text-xs font-semibold text-[#5C534B] mb-1">Full Name</label>
+                <label className="block text-xs font-semibold text-[#5C534B] mb-1">
+                  {role === 'hotel' ? 'Manager Name' : 'Full Name'}
+                </label>
                 <input
                   type="text"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Priya Nair"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30 focus:border-[#FF5200]"
+                  placeholder={role === 'hotel' ? 'Rajesh Kumar' : 'Priya Nair'}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
                 />
+              </div>
+            )}
+
+            {mode === 'signup' && role === 'hotel' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#5C534B] mb-1">Restaurant to Manage</label>
+                <select
+                  value={restaurantId}
+                  onChange={(e) => setRestaurantId(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-[#E2D9CE] text-sm bg-white"
+                >
+                  {(meta?.restaurants || [{ id: 'R001', name: 'Chaat Hub 1', city: 'Bengaluru', cuisine: 'South Indian', is_open: true }]).map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.id} — {r.name} ({r.city})
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
 
@@ -157,8 +252,7 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30 focus:border-[#FF5200]"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
               />
             </div>
 
@@ -169,12 +263,11 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30 focus:border-[#FF5200]"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
               />
             </div>
 
-            {mode === 'signup' && (
+            {mode === 'signup' && role === 'user' && (
               <>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -182,11 +275,9 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
                     <select
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-[#E2D9CE] text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
+                      className="w-full px-3 py-2.5 rounded-xl border border-[#E2D9CE] text-sm bg-white"
                     >
-                      {CITIES.map((c) => (
-                        <option key={c} value={c}>{c}</option>
-                      ))}
+                      {cities.map((c) => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
                   <div>
@@ -194,7 +285,7 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
                     <select
                       value={diet}
                       onChange={(e) => setDiet(e.target.value as Diet)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-[#E2D9CE] text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
+                      className="w-full px-3 py-2.5 rounded-xl border border-[#E2D9CE] text-sm bg-white"
                     >
                       <option value="veg">Vegetarian</option>
                       <option value="jain">Jain</option>
@@ -232,7 +323,7 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
                     step={50}
                     value={budget}
                     onChange={(e) => setBudget(Number(e.target.value))}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm focus:outline-none focus:ring-2 focus:ring-[#FF5200]/30"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2D9CE] text-sm"
                   />
                 </div>
               </>
@@ -247,22 +338,35 @@ export function AuthScreen({ onAuth }: AuthScreenProps) {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3 rounded-xl bg-[#FF5200] hover:bg-[#E64900] text-white font-bold text-sm transition flex items-center justify-center gap-2 disabled:opacity-60 shadow-lg shadow-[#FF5200]/25"
+              className={`w-full py-3 rounded-xl text-white font-bold text-sm transition flex items-center justify-center gap-2 disabled:opacity-60 shadow-lg ${
+                role === 'hotel'
+                  ? 'bg-[#1A1614] hover:bg-[#2F2824] shadow-black/15'
+                  : 'bg-[#FF5200] hover:bg-[#E64900] shadow-[#FF5200]/25'
+              }`}
             >
               {loading ? 'Please wait...' : mode === 'login' ? 'Sign In' : 'Create Account'}
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
 
-          <div className="mt-5 pt-5 border-t border-[#EDE6DC]">
+          <div className="mt-5 pt-4 border-t border-[#EDE6DC] grid grid-cols-1 gap-2">
             <button
               type="button"
-              onClick={handleDemoLogin}
+              onClick={() => quickDemo('demo@twiggy.in', 'twiggy123')}
               disabled={loading}
-              className="w-full py-2.5 rounded-xl bg-[#FAF4ED] hover:bg-[#F3E9DC] border border-[#E5D7C5] text-[#3B3028] font-semibold text-sm transition flex items-center justify-center gap-2"
+              className="w-full py-2 rounded-xl bg-[#FFF2EB] hover:bg-[#FFE4D5] border border-[#FFD1BA] text-[#B03900] font-bold text-xs transition flex items-center justify-center gap-2"
             >
-              <Sparkles className="w-4 h-4 text-[#FF5200]" />
-              Try Demo Account (Aarav · Veg · No Peanut)
+              <UserIcon className="w-3.5 h-3.5" />
+              Demo Customer (demo@twiggy.in)
+            </button>
+            <button
+              type="button"
+              onClick={() => quickDemo('hotel@twiggy.in', 'hotel123')}
+              disabled={loading}
+              className="w-full py-2 rounded-xl bg-[#F5F0E9] hover:bg-[#EAE2D7] border border-[#DCD2C5] text-[#2B231E] font-bold text-xs transition flex items-center justify-center gap-2"
+            >
+              <Store className="w-3.5 h-3.5" />
+              Demo Hotel Partner (hotel@twiggy.in · R001)
             </button>
           </div>
         </div>
