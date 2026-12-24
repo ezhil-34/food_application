@@ -1,0 +1,7 @@
+node_modules
+dist
+data
+twiggy_genie_v1
+package-lock.json
+evals/**/*.json
+*.md

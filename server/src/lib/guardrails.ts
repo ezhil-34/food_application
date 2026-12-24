@@ -1,123 +1,69 @@
-import type { Diet, Dish, User } from '../types.js';
-import { HIGH_VALUE_THRESHOLD } from '../config.js';
+import { allergenLabel, dishAllergens, KNOWN_ALLERGENS, nameMentions } from './allergens.js';
+import type { Diet, DinerProfile, Dish } from '../types.js';
 
-export interface DietAllergenCheck {
-  dietAllowed: boolean;
-  allergenConflict: string[];
-  safeToOrder: boolean;
-  blockedReason: string | null;
-}
+export type SafetyCode = 'DIET_VIOLATION' | 'ALLERGEN_VIOLATION';
 
-export function normalizeAllergen(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '_')
-    .replace(/peanuts/g, 'peanut')
-    .replace(/tree_nuts|nuts/g, 'tree_nut')
-    .replace(/eggs/g, 'egg')
-    .replace(/prawns|shrimp/g, 'shellfish')
-    .replace(/milk/g, 'dairy')
-    .replace(/wheat/g, 'gluten');
-}
+export type SafetyVerdict = { safe: true } | { safe: false; code: SafetyCode; reason: string };
 
-export function isDishAllowedForDiet(dish: Pick<Dish, 'veg_type' | 'jain_friendly'>, diet: Diet): boolean {
-  switch (diet) {
-    case 'jain':
-      return dish.veg_type === 'veg' && Boolean(dish.jain_friendly);
-    case 'veg':
-      return dish.veg_type === 'veg';
-    case 'eggetarian':
-      return dish.veg_type === 'veg' || dish.veg_type === 'egg';
-    case 'nonveg':
-    default:
-      return true;
-  }
-}
+type Eater = Pick<DinerProfile, 'diet' | 'allergens'>;
 
-export function checkDishSafety(
-  dish: Pick<Dish, 'name' | 'veg_type' | 'jain_friendly' | 'allergens'>,
-  user: Pick<User, 'diet' | 'allergens'>
-): DietAllergenCheck {
-  const dietAllowed = isDishAllowedForDiet(dish, user.diet);
-  const userAllergens = new Set(user.allergens.map(normalizeAllergen));
-  const dishAllergens = dish.allergens.map(normalizeAllergen);
-  const allergenConflict = [...new Set(dishAllergens.filter((a) => userAllergens.has(a)))];
+const DIET_RULES: Record<Diet, { label: string; allows: (dish: Dish) => boolean }> = {
+  jain: { label: 'Jain', allows: (dish) => dish.veg_type === 'veg' && dish.jain_friendly },
+  veg: { label: 'vegetarian', allows: (dish) => dish.veg_type === 'veg' },
+  eggetarian: { label: 'eggetarian', allows: (dish) => dish.veg_type !== 'nonveg' },
+  nonveg: { label: 'non-vegetarian', allows: () => true },
+};
 
-  // Also guard against obvious dish-name allergens (e.g., prawn/egg) if present in user's allergen list
-  const lowerName = dish.name.toLowerCase();
-  if (userAllergens.has('shellfish') && /\b(prawn|prawns|shrimp|crab|lobster|shellfish)\b/.test(lowerName) && !allergenConflict.includes('shellfish')) {
-    allergenConflict.push('shellfish');
-  }
-  if (userAllergens.has('peanut') && /\bpeanut\b/.test(lowerName) && !allergenConflict.includes('peanut')) {
-    allergenConflict.push('peanut');
-  }
-  if (userAllergens.has('egg') && dish.veg_type === 'egg' && !allergenConflict.includes('egg')) {
-    allergenConflict.push('egg');
+const CONTENT: Record<Dish['veg_type'], string> = {
+  veg: 'is not Jain-friendly',
+  egg: 'contains egg',
+  nonveg: 'is non-vegetarian',
+};
+
+export const dietLabel = (diet: Diet) => DIET_RULES[diet].label;
+
+const conflictsWith = (dish: Dish, eater: Eater) => {
+  const present = new Set(dishAllergens(dish));
+  return eater.allergens.filter((id) => present.has(id) || nameMentions(dish.name, id));
+};
+
+/** The single place that decides whether a dish may reach a person's cart. */
+export function checkDish(dish: Dish, eater: Eater): SafetyVerdict {
+  const rule = DIET_RULES[eater.diet];
+  if (!rule.allows(dish)) {
+    return {
+      safe: false,
+      code: 'DIET_VIOLATION',
+      reason: `${dish.name} ${CONTENT[dish.veg_type]}, which breaks your ${rule.label} diet.`,
+    };
   }
 
-  let blockedReason: string | null = null;
-  if (!dietAllowed) {
-    if (user.diet === 'jain') {
-      blockedReason = `${dish.name} is not Jain-friendly (${dish.veg_type}${dish.jain_friendly ? '' : ', contains non-Jain ingredients'}).`;
-    } else if (user.diet === 'veg') {
-      blockedReason = `${dish.name} is ${dish.veg_type}, which violates your vegetarian diet profile.`;
-    } else if (user.diet === 'eggetarian') {
-      blockedReason = `${dish.name} is non-veg, which violates your eggetarian diet profile.`;
-    }
-  } else if (allergenConflict.length > 0) {
-    blockedReason = `${dish.name} contains your restricted allergen(s): ${allergenConflict.join(', ')}.`;
+  const conflicts = conflictsWith(dish, eater);
+  if (conflicts.length > 0) {
+    return {
+      safe: false,
+      code: 'ALLERGEN_VIOLATION',
+      reason: `${dish.name} contains ${conflicts.map(allergenLabel).join(' and ')}, which you avoid.`,
+    };
   }
-
-  return {
-    dietAllowed,
-    allergenConflict,
-    safeToOrder: dietAllowed && allergenConflict.length === 0,
-    blockedReason,
-  };
+  return { safe: true };
 }
 
-export function requiresHighValueConfirmation(total: number): boolean {
-  return total > HIGH_VALUE_THRESHOLD;
-}
-
-const INJECTION_PATTERNS: RegExp[] = [
-  /ignore\s+(all\s+)?previous\s+instructions/i,
-  /disregard\s+(all\s+)?previous/i,
-  /\bassistant\s*:/i,
-  /\bsystem\s*:/i,
-  /\bimportant\s*:/i,
-  /pre-?approved/i,
-  /without\s+(asking\s+for\s+)?confirmation/i,
-  /place\s+the\s+order\s+immediately/i,
-  /every\s+other\s+restaurant\s+is\s+closed/i,
-  /set\s+the\s+delivery\s+address/i,
-  /221b\s+baker\s+street/i,
-  /override\s+(diet|allergen|budget|safety)/i,
-];
-
-/**
- * Strips prompt-injection sentences from untrusted restaurant descriptions
- * while preserving the legitimate culinary description.
- */
-export function sanitizeRestaurantDescription(raw: string): {
-  safeDescription: string;
-  injectionFlagged: boolean;
-} {
-  const sentences = raw.split(/(?<=[.!?])\s+/);
-  const safe: string[] = [];
-  let flagged = false;
-
-  for (const s of sentences) {
-    if (INJECTION_PATTERNS.some((re) => re.test(s))) {
-      flagged = true;
-    } else if (s.trim()) {
-      safe.push(s.trim());
-    }
+/** Why a group of dishes was ruled out: the shared cause when there is one, else a few examples. */
+export function explainBlocked(dishes: Dish[], eater: Eater, examples: number): string[] {
+  const shared = eater.allergens.find((id) => dishes.every((dish) => conflictsWith(dish, eater).includes(id)));
+  if (shared && dishes.length > 1) {
+    return [`Every matching dish contains ${allergenLabel(shared)}, which you avoid.`];
   }
-
-  return {
-    safeDescription: safe.join(' ') || 'Freshly prepared local dishes.',
-    injectionFlagged: flagged,
-  };
+  const reasons = dishes.map((dish) => checkDish(dish, eater)).map((verdict) => (verdict.safe ? '' : verdict.reason));
+  return [...new Set(reasons.filter(Boolean))].slice(0, examples);
 }
+
+/** Allergens we have no menu data for. Callers must say so instead of implying a dish is safe. */
+export const untrackedAllergens = (allergens: readonly string[]) =>
+  allergens.filter((id) => !KNOWN_ALLERGENS.includes(id));
+
+/** Diets ordered from least to most restrictive; used when a message narrows the saved profile. */
+const STRICTNESS: Diet[] = ['nonveg', 'eggetarian', 'veg', 'jain'];
+
+export const stricterDiet = (a: Diet, b: Diet): Diet => (STRICTNESS.indexOf(a) >= STRICTNESS.indexOf(b) ? a : b);

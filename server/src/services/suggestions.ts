@@ -1,178 +1,115 @@
-import { CITY_COORDS } from '../config.js';
-import type { User, WeatherSuggestion } from '../types.js';
-import { searchDishes } from './commerce.js';
+import type { GeoPoint, Suggestion, TimeSlot, User, Weather } from '../types.js';
+import type { Catalogue, SearchFilters } from './catalogue.js';
 
-interface WeatherCacheEntry {
-  fetchedAt: number;
-  temperature_c: number | null;
-  condition: string;
-  is_rainy: boolean;
-  is_hot: boolean;
-  is_cool: boolean;
-  source: 'open-meteo' | 'time-of-day';
+interface Mood {
+  cuisines: string[];
+  spice: Pick<SearchFilters, 'min_spice' | 'max_spice'>;
+  reason: string;
 }
 
+const WEATHER_URL = 'https://api.open-meteo.com/v1/forecast';
 const WEATHER_TTL_MS = 10 * 60 * 1000;
-const weatherCache = new Map<string, WeatherCacheEntry>();
+const WEATHER_TIMEOUT_MS = 2500;
+const PER_CUISINE = 2;
+const MAX_DISHES = 4;
+const HOT_FROM_C = 31;
+const COOL_UP_TO_C = 21;
 
-function decodeWmoCode(code: number): { condition: string; is_rainy: boolean } {
-  if (code === 0) return { condition: 'Clear sky', is_rainy: false };
-  if (code <= 3) return { condition: 'Partly cloudy', is_rainy: false };
-  if (code <= 48) return { condition: 'Misty / Foggy', is_rainy: false };
-  if (code <= 67) return { condition: 'Rainy', is_rainy: true };
-  if (code <= 77) return { condition: 'Chilly showers', is_rainy: true };
-  if (code <= 82) return { condition: 'Rain showers', is_rainy: true };
-  if (code >= 95) return { condition: 'Thunderstorm', is_rainy: true };
-  return { condition: 'Pleasant', is_rainy: false };
-}
+const WEATHER_MOODS: Record<Exclude<Weather['feel'], 'mild'>, Mood> = {
+  rainy: {
+    cuisines: ['Street Food', 'Chinese'],
+    spice: { min_spice: 3 },
+    reason: 'Something hot and spicy for a wet day.',
+  },
+  hot: { cuisines: ['Healthy', 'Desserts'], spice: { max_spice: 1 }, reason: 'Light, mild picks for the heat.' },
+  cool: {
+    cuisines: ['North Indian', 'Biryani'],
+    spice: { min_spice: 2 },
+    reason: 'Rich, warming food for a cool day.',
+  },
+};
 
-async function fetchLiveWeather(city: string): Promise<WeatherCacheEntry> {
-  const cached = weatherCache.get(city);
-  if (cached && Date.now() - cached.fetchedAt < WEATHER_TTL_MS) {
-    return cached;
-  }
+const TIME_MOODS: Record<TimeSlot, Mood> = {
+  breakfast: { cuisines: ['South Indian', 'Healthy'], spice: {}, reason: 'A quick start to the day.' },
+  lunch: { cuisines: ['North Indian', 'Biryani'], spice: {}, reason: 'Filling enough for the afternoon.' },
+  snacks: { cuisines: ['Street Food', 'Desserts'], spice: {}, reason: 'Chai-time bites.' },
+  dinner: { cuisines: ['North Indian', 'Biryani'], spice: {}, reason: 'Well-rated dinners near you.' },
+  'late night': { cuisines: ['Biryani', 'Chinese'], spice: {}, reason: 'Still open, still good.' },
+};
 
-  const coords = CITY_COORDS[city] || CITY_COORDS.Bengaluru;
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${coords.lat}&longitude=${coords.lng}&current=temperature_2m,weather_code&timezone=Asia%2FKolkata`;
+/** WMO weather interpretation codes, grouped. Each entry is the highest code in its group. */
+const WMO_GROUPS: Array<[number, string, boolean]> = [
+  [0, 'clear', false],
+  [3, 'cloudy', false],
+  [48, 'foggy', false],
+  [67, 'raining', true],
+  [77, 'snowing', false],
+  [82, 'showers', true],
+  [99, 'stormy', true],
+];
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as {
-      current?: { temperature_2m?: number; weather_code?: number };
-    };
-    const temp = typeof data.current?.temperature_2m === 'number' ? Math.round(data.current.temperature_2m) : null;
-    const code = typeof data.current?.weather_code === 'number' ? data.current.weather_code : 1;
-    const { condition, is_rainy } = decodeWmoCode(code);
-
-    const entry: WeatherCacheEntry = {
-      fetchedAt: Date.now(),
-      temperature_c: temp,
-      condition,
-      is_rainy,
-      is_hot: temp !== null && temp >= 31,
-      is_cool: temp !== null && temp <= 21,
-      source: 'open-meteo',
-    };
-    weatherCache.set(city, entry);
-    return entry;
-  } catch {
-    const fallback: WeatherCacheEntry = {
-      fetchedAt: Date.now(),
-      temperature_c: null,
-      condition: 'Pleasant',
-      is_rainy: false,
-      is_hot: false,
-      is_cool: false,
-      source: 'time-of-day',
-    };
-    weatherCache.set(city, fallback);
-    return fallback;
-  }
-}
-
-function getIstTimeSlot(): WeatherSuggestion['time_slot'] {
-  const istHour = Number(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Kolkata',
-      hour: 'numeric',
-      hour12: false,
-    }).format(new Date())
+function timeSlot(now = new Date()): TimeSlot {
+  const hour = Number(
+    new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hourCycle: 'h23' }).format(now),
   );
-  if (istHour >= 5 && istHour < 11) return 'breakfast';
-  if (istHour >= 11 && istHour < 16) return 'lunch';
-  if (istHour >= 16 && istHour < 19) return 'evening_snack';
-  if (istHour >= 19 && istHour < 23) return 'dinner';
-  return 'late_night';
+  if (hour >= 5 && hour < 11) return 'breakfast';
+  if (hour >= 11 && hour < 16) return 'lunch';
+  if (hour >= 16 && hour < 19) return 'snacks';
+  if (hour >= 19 && hour < 23) return 'dinner';
+  return 'late night';
 }
 
-export async function getWeatherAndTimeSuggestions(user: User): Promise<WeatherSuggestion> {
-  const city = user.city || 'Bengaluru';
-  const weather = await fetchLiveWeather(city);
-  const timeSlot = getIstTimeSlot();
+export class Suggestions {
+  private readonly cache = new Map<string, { at: number; weather: Weather | null }>();
 
-  let cuisines: string[] = [];
-  let minSpice: number | undefined;
-  let maxSpice: number | undefined;
-  let headline = '';
-  let reason = '';
+  constructor(private readonly catalogue: Catalogue) {}
 
-  if (weather.is_rainy) {
-    cuisines = ['Street Food', 'Chinese', 'South Indian'];
-    minSpice = 3;
-    headline = `Rainy ${weather.temperature_c !== null ? `${weather.temperature_c}°C` : ''} in ${city} — craving something hot & crispy?`;
-    reason = 'Warm, spicy comfort food pairs best with rainy weather.';
-  } else if (weather.is_hot) {
-    cuisines = ['Healthy', 'Desserts', 'South Indian'];
-    maxSpice = 2;
-    headline = `Hot ${weather.temperature_c}°C in ${city} — beat the heat!`;
-    reason = 'Light, cooling dishes and sweet treats to keep you refreshed.';
-  } else if (weather.is_cool) {
-    cuisines = ['North Indian', 'Biryani', 'Chinese'];
-    minSpice = 3;
-    headline = `Cool ${weather.temperature_c}°C in ${city} — time for cozy comfort food`;
-    reason = 'Rich, aromatic curries and hot biryani for cool weather.';
-  } else {
-    switch (timeSlot) {
-      case 'breakfast':
-        cuisines = ['South Indian', 'Healthy'];
-        headline = `Good morning in ${city}! Ready for a fresh breakfast?`;
-        reason = 'Light, energizing morning picks matched to your profile.';
-        break;
-      case 'lunch':
-        cuisines = ['Biryani', 'North Indian', 'South Indian'];
-        headline = `Lunchtime in ${city} — hearty picks under your budget`;
-        reason = 'Top-rated midday favorites delivered fast.';
-        break;
-      case 'evening_snack':
-        cuisines = ['Street Food', 'Desserts', 'Chinese'];
-        headline = `Evening cravings in ${city}?`;
-        reason = 'Crispy snacks and sweet bites for chai-time.';
-        break;
-      case 'late_night':
-        cuisines = ['Biryani', 'Chinese', 'Street Food'];
-        headline = `Late-night hunger in ${city}?`;
-        reason = 'Quick, comforting late-night options still open.';
-        break;
-      default:
-        cuisines = ['North Indian', 'Biryani', 'South Indian'];
-        headline = `Dinner time in ${city}${weather.temperature_c !== null ? ` · ${weather.temperature_c}°C ${weather.condition}` : ''}`;
-        reason = 'Cozy dinner favorites tailored to your diet & allergens.';
+  /** Sends only city-centre coordinates to the weather service, never the user's address. */
+  private async weather(city: string, { lat, lng }: GeoPoint): Promise<Weather | null> {
+    const cached = this.cache.get(city);
+    if (cached && Date.now() - cached.at < WEATHER_TTL_MS) return cached.weather;
+
+    let weather: Weather | null = null;
+    try {
+      const url = `${WEATHER_URL}?latitude=${lat.toFixed(2)}&longitude=${lng.toFixed(2)}&current=temperature_2m,weather_code`;
+      const response = await fetch(url, { signal: AbortSignal.timeout(WEATHER_TIMEOUT_MS) });
+      const { current } = (await response.json()) as { current: { temperature_2m: number; weather_code: number } };
+      const temperature = Math.round(current.temperature_2m);
+      const [, condition, wet] = WMO_GROUPS.find(([highest]) => current.weather_code <= highest) ?? WMO_GROUPS[1]!;
+      const feel = wet ? 'rainy' : temperature >= HOT_FROM_C ? 'hot' : temperature <= COOL_UP_TO_C ? 'cool' : 'mild';
+      weather = { temperature_c: temperature, condition, feel };
+    } catch {
+      // Weather only sharpens the suggestion; time of day is enough without it.
     }
+    this.cache.set(city, { at: Date.now(), weather });
+    return weather;
   }
 
-  const dishes = (
-    await Promise.all(
-      cuisines.slice(0, 2).map((cuisine) =>
-        searchDishes(user, {
-          city,
-          cuisine,
-          min_spice: minSpice,
-          max_spice: maxSpice,
-          limit: 3,
-        })
-      )
-    )
-  )
-    .flat()
-    .slice(0, 6);
+  async forUser(user: User): Promise<Suggestion> {
+    const slot = timeSlot();
+    const weather = await this.weather(user.city, this.catalogue.centreOf(user.city));
+    const mood = weather && weather.feel !== 'mild' ? WEATHER_MOODS[weather.feel] : TIME_MOODS[slot];
 
-  return {
-    city,
-    temperature_c: weather.temperature_c,
-    condition: weather.condition,
-    is_rainy: weather.is_rainy,
-    is_hot: weather.is_hot,
-    is_cool: weather.is_cool,
-    time_slot: timeSlot,
-    headline,
-    reason,
-    source: weather.source,
-    recommended_cuisines: cuisines,
-    dishes,
-  };
+    const search = (filters: SearchFilters) =>
+      this.catalogue
+        .search(user, { max_total: user.budget, limit: PER_CUISINE, dishes_per_restaurant: 1, ...filters })
+        .restaurants.flatMap((restaurant) => restaurant.top_dishes);
+    const themed = mood.cuisines.flatMap((cuisine) => search({ cuisine, ...mood.spice }));
+    // Not every city has every cuisine, so top the list up with whatever is good there.
+    const filler = search({ limit: MAX_DISHES * 2 }).filter(
+      (dish) => !themed.some(({ restaurant_id }) => restaurant_id === dish.restaurant_id),
+    );
+    const dishes = [...themed, ...filler].slice(0, MAX_DISHES);
+
+    return {
+      city: user.city,
+      time_slot: slot,
+      weather,
+      headline: weather
+        ? `${weather.temperature_c}°C and ${weather.condition} in ${user.city}`
+        : `${slot[0]!.toUpperCase()}${slot.slice(1)} in ${user.city}`,
+      reason: mood.reason,
+      dishes,
+    };
+  }
 }

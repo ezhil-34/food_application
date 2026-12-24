@@ -1,33 +1,16 @@
-export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLng = ((lng2 - lng1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLng / 2) ** 2;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Number((R * c).toFixed(1));
+import { config } from '../config.js';
+import type { GeoPoint } from '../types.js';
+
+const EARTH_RADIUS_KM = 6371;
+const radians = (degrees: number) => (degrees * Math.PI) / 180;
+
+export function distanceKm(from: GeoPoint, to: GeoPoint): number {
+  const dLat = radians(to.lat - from.lat);
+  const dLng = radians(to.lng - from.lng);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(radians(from.lat)) * Math.cos(radians(to.lat)) * Math.sin(dLng / 2) ** 2;
+  return Number((EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
 }
 
-/**
- * Delivery ETA = prep_minutes + travel time derived from distance.
- * Assumes ~2.5 min/km + 4 min rider dispatch buffer in metro traffic.
- */
-export function calculateEtaMinutes(
-  prepMinutes: number,
-  userLat: number,
-  userLng: number,
-  restLat: number,
-  restLng: number
-): { distanceKm: number; etaMinutes: number } {
-  const distanceKm = haversineKm(userLat, userLng, restLat, restLng);
-  // Clamp unrealistically huge distances (e.g., if user asks for another city)
-  const effectiveKm = Math.min(distanceKm, 25);
-  const travelMinutes = Math.max(5, Math.round(effectiveKm * 2.5 + 4));
-  return {
-    distanceKm,
-    etaMinutes: Math.round(prepMinutes + travelMinutes),
-  };
+export function etaMinutes(prepMinutes: number, km: number): number {
+  return Math.round(prepMinutes + config.DISPATCH_BUFFER_MINUTES + km * config.TRAVEL_MINUTES_PER_KM);
 }

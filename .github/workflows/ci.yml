@@ -1,0 +1,37 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATA_STORE: sqlite
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - run: npm run setup
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run evals
+      - run: npm run build
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t twiggy .
+      - run: docker run -d -p 3001:3001 --name twiggy twiggy
+      - run: curl --fail --silent --retry 15 --retry-all-errors --retry-delay 1 http://localhost:3001/api/health

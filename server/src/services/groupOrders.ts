@@ -1,218 +1,229 @@
-import crypto from 'node:crypto';
-import { EventEmitter } from 'node:events';
-import { COLLECTIONS, getDb } from '../db/database.js';
-import type { GroupOrder, GroupOrderItem, User } from '../types.js';
-import {
-  addToCart,
-  clearCart,
-  CommerceError,
-  getDishById,
-  getRestaurantById,
-  previewOrder,
-} from './commerce.js';
+import { config } from '../config.js';
+import { AppError } from '../lib/errors.js';
+import { billFor } from '../lib/pricing.js';
+import { randomToken, readableId, sha256 } from '../lib/secrets.js';
+import type { Store } from '../store/index.js';
+import type { StoreTransaction } from '../store/types.js';
+import type { Dish, OrderPreview, PublicGroupOrder, SkippedItem, User } from '../types.js';
+import type { CartService } from './cart.js';
+import type { Catalogue } from './catalogue.js';
+import type { EventBus } from './events.js';
+import type { OrderService } from './orders.js';
 
-export const groupOrderEvents = new EventEmitter();
-groupOrderEvents.setMaxListeners(100);
-
-function mapGroupDoc(data: Record<string, unknown>): GroupOrder {
-  const items = Array.isArray(data.items) ? (data.items as GroupOrderItem[]) : [];
-  const subtotal = items.reduce((sum, i) => sum + i.unit_price * i.quantity, 0);
-  return {
-    id: String(data.id),
-    host_user_id: String(data.host_user_id),
-    host_name: String(data.host_name),
-    restaurant_id: String(data.restaurant_id),
-    restaurant_name: String(data.restaurant_name),
-    city: String(data.city),
-    status: (data.status as GroupOrder['status']) || 'OPEN',
-    participants: Array.isArray(data.participants)
-      ? (data.participants as GroupOrder['participants'])
-      : [],
-    items,
-    subtotal,
-    created_at: String(data.created_at),
-    updated_at: String(data.updated_at),
-  };
+interface GroupItem {
+  id: string;
+  dish_id: string;
+  quantity: number;
+  participant_id: string;
 }
 
-export async function createGroupOrder(host: User, restaurantId: string): Promise<GroupOrder> {
-  const db = getDb();
-  const rest = await getRestaurantById(restaurantId);
-  if (!rest) {
-    throw new CommerceError(`Restaurant ${restaurantId} not found`, 'RESTAURANT_NOT_FOUND', 404);
-  }
-  if (!rest.is_open) {
-    throw new CommerceError(`${rest.name} is currently closed and cannot start a group order.`, 'RESTAURANT_CLOSED', 400);
-  }
-
-  const id = `GRP_${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  const now = new Date().toISOString();
-  const group: GroupOrder = {
-    id,
-    host_user_id: host.id,
-    host_name: host.name,
-    restaurant_id: rest.id,
-    restaurant_name: rest.name,
-    city: rest.city,
-    status: 'OPEN',
-    participants: [{ name: host.name, joined_at: now }],
-    items: [],
-    subtotal: 0,
-    created_at: now,
-    updated_at: now,
-  };
-
-  await db.collection(COLLECTIONS.groupOrders).doc(id).set(group);
-  return group;
+interface GroupDoc {
+  id: string;
+  host_user_id: string;
+  host_name: string;
+  restaurant_id: string;
+  status: 'OPEN' | 'LOCKED';
+  participants: Array<{ id: string; name: string; token_hash: string }>;
+  items: GroupItem[];
+  created_at: string;
 }
 
-export async function getGroupOrder(groupId: string): Promise<GroupOrder> {
-  const db = getDb();
-  const snap = await db.collection(COLLECTIONS.groupOrders).doc(groupId).get();
-  if (!snap.exists) {
-    throw new CommerceError(`Group order ${groupId} not found`, 'GROUP_NOT_FOUND', 404);
+const MAX_PARTICIPANTS = 20;
+const HOST = 'host';
+
+/** A shared basket. The link lets friends join; each friend can only edit their own dishes. */
+export class GroupOrders {
+  constructor(
+    private readonly store: Store,
+    private readonly catalogue: Catalogue,
+    private readonly carts: CartService,
+    private readonly orders: OrderService,
+    private readonly bus: EventBus,
+  ) {}
+
+  private publish(doc: GroupDoc): PublicGroupOrder {
+    const restaurant = this.catalogue.restaurant(doc.restaurant_id);
+    const names = new Map(doc.participants.map(({ id, name }) => [id, name]));
+    const items = doc.items.flatMap((item) => {
+      const dish = this.catalogue.findDish(item.dish_id);
+      return dish
+        ? [
+            {
+              ...item,
+              name: dish.name,
+              unit_price: dish.price,
+              veg_type: dish.veg_type,
+              added_by: names.get(item.participant_id) ?? 'Friend',
+            },
+          ]
+        : [];
+    });
+    const { subtotal, total } = billFor(items.reduce((sum, item) => sum + item.unit_price * item.quantity, 0));
+    return {
+      id: doc.id,
+      host_name: doc.host_name,
+      restaurant_id: restaurant.id,
+      restaurant_name: restaurant.name,
+      city: restaurant.city,
+      status: doc.status,
+      participants: doc.participants.map(({ id, name }) => ({ id, name })),
+      items,
+      subtotal,
+      estimated_total: total,
+      created_at: doc.created_at,
+    };
   }
-  return mapGroupDoc(snap.data()!);
-}
 
-export async function listHostGroupOrders(hostUserId: string): Promise<GroupOrder[]> {
-  const db = getDb();
-  const snap = await db
-    .collection(COLLECTIONS.groupOrders)
-    .where('host_user_id', '==', hostUserId)
-    .get();
-  return snap.docs
-    .map((d) => mapGroupDoc(d.data()))
-    .sort((a, b) => b.created_at.localeCompare(a.created_at))
-    .slice(0, 15);
-}
-
-export async function addGroupOrderItem(
-  groupId: string,
-  dishId: string,
-  quantity: number,
-  addedBy: string
-): Promise<GroupOrder> {
-  const db = getDb();
-  const group = await getGroupOrder(groupId);
-  if (group.status !== 'OPEN') {
-    throw new CommerceError(`This group order is ${group.status.toLowerCase()} and no longer accepting items.`, 'GROUP_CLOSED', 400);
+  private async load(tx: Pick<StoreTransaction, 'get'>, id: string): Promise<GroupDoc> {
+    const doc = await tx.get<GroupDoc>('group_orders', id);
+    if (!doc) throw new AppError('GROUP_NOT_FOUND', 'This group order does not exist.', 404);
+    return doc;
   }
 
-  const dish = await getDishById(dishId);
-  if (!dish || dish.restaurant_id !== group.restaurant_id) {
-    throw new CommerceError(`Dish ${dishId} does not belong to ${group.restaurant_name}.`, 'INVALID_DISH', 400);
+  private async edit(id: string, change: (doc: GroupDoc) => GroupDoc): Promise<PublicGroupOrder> {
+    const saved = await this.store.transaction(async (tx) => {
+      const doc = await this.load(tx, id);
+      if (doc.status !== 'OPEN') {
+        throw new AppError('GROUP_LOCKED', 'The host has already checked out this group order.', 409);
+      }
+      const next = change(doc);
+      tx.set('group_orders', id, next);
+      return next;
+    });
+    const group = this.publish(saved);
+    this.bus.emit('group', group);
+    return group;
   }
 
-  const cleanName = addedBy.trim().slice(0, 40) || 'Friend';
-  const qty = Math.min(Math.max(Math.floor(quantity || 1), 1), 20);
-  const now = new Date().toISOString();
-
-  const participants = [...group.participants];
-  if (!participants.some((p) => p.name.toLowerCase() === cleanName.toLowerCase())) {
-    participants.push({ name: cleanName, joined_at: now });
+  async create(host: User, restaurantId: string): Promise<PublicGroupOrder> {
+    const restaurant = this.catalogue.restaurant(restaurantId);
+    this.catalogue.assertCanDeliver(restaurant, host);
+    const doc: GroupDoc = {
+      id: randomToken('grp', 12),
+      host_user_id: host.id,
+      host_name: host.name,
+      restaurant_id: restaurant.id,
+      status: 'OPEN',
+      participants: [{ id: HOST, name: host.name, token_hash: '' }],
+      items: [],
+      created_at: new Date().toISOString(),
+    };
+    await this.store.set('group_orders', doc.id, doc);
+    return this.publish(doc);
   }
 
-  const items = [...group.items];
-  const existing = items.find(
-    (i) => i.dish_id === dish.id && i.added_by.toLowerCase() === cleanName.toLowerCase()
-  );
-  if (existing) {
-    existing.quantity += qty;
-  } else {
-    items.push({
-      id: `gi_${crypto.randomUUID().slice(0, 6)}`,
-      dish_id: dish.id,
-      name: dish.name,
-      unit_price: dish.price,
-      quantity: qty,
-      added_by: cleanName,
-      veg_type: dish.veg_type,
-      jain_friendly: dish.jain_friendly,
-      spice_level: dish.spice_level,
-      allergens: dish.allergens,
-      prep_minutes: dish.prep_minutes,
+  async get(id: string): Promise<PublicGroupOrder> {
+    return this.publish(await this.load(this.store, id));
+  }
+
+  async listHosted(host: User): Promise<PublicGroupOrder[]> {
+    const docs = await this.store.find<GroupDoc>('group_orders', { host_user_id: host.id });
+    return docs
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 10)
+      .map((doc) => this.publish(doc));
+  }
+
+  async join(
+    id: string,
+    name: string,
+  ): Promise<{ participant_id: string; guest_token: string; group: PublicGroupOrder }> {
+    const guestToken = randomToken('gst', 18);
+    const participantId = readableId('P', 4);
+    const group = await this.edit(id, (doc) => {
+      if (doc.participants.length >= MAX_PARTICIPANTS) {
+        throw new AppError('GROUP_FULL', `A group order holds up to ${MAX_PARTICIPANTS} people.`, 409);
+      }
+      return {
+        ...doc,
+        participants: [...doc.participants, { id: participantId, name, token_hash: sha256(guestToken) }],
+      };
+    });
+    return { participant_id: participantId, guest_token: guestToken, group };
+  }
+
+  private participant(doc: GroupDoc, actor: { guestToken?: string; user?: User | null }): string {
+    if (actor.user?.id === doc.host_user_id) return HOST;
+    const hash = actor.guestToken ? sha256(actor.guestToken) : null;
+    const match = hash && doc.participants.find((participant) => participant.token_hash === hash);
+    if (!match) throw new AppError('NOT_A_PARTICIPANT', 'Join this group order before changing it.', 403);
+    return match.id;
+  }
+
+  setItem(
+    id: string,
+    actor: { guestToken?: string; user?: User | null },
+    dishId: string,
+    quantity: number,
+  ): Promise<PublicGroupOrder> {
+    const dish: Dish = this.catalogue.dish(dishId);
+    return this.edit(id, (doc) => {
+      if (dish.restaurant_id !== doc.restaurant_id) {
+        throw new AppError('WRONG_RESTAURANT', 'That dish is not on this menu.');
+      }
+      if (quantity > config.MAX_ITEM_QUANTITY) {
+        throw new AppError('INVALID_QUANTITY', `Quantity can be at most ${config.MAX_ITEM_QUANTITY}.`);
+      }
+      const participantId = this.participant(doc, actor);
+      const mine = (item: GroupItem) => item.dish_id === dish.id && item.participant_id === participantId;
+      const existing = doc.items.find(mine);
+      const others = doc.items.filter((item) => !mine(item));
+      return {
+        ...doc,
+        items:
+          quantity === 0
+            ? others
+            : [
+                ...others,
+                { id: existing?.id ?? readableId('I', 4), dish_id: dish.id, quantity, participant_id: participantId },
+              ],
+      };
     });
   }
 
-  const subtotal = items.reduce((sum, i) => sum + i.unit_price * i.quantity, 0);
-  const updated: GroupOrder = {
-    ...group,
-    participants,
-    items,
-    subtotal,
-    updated_at: now,
-  };
+  /**
+   * Moves the basket into the host's cart. The host's guardrails still apply, so
+   * dishes they cannot order are reported back rather than silently dropped.
+   */
+  async checkout(host: User, id: string): Promise<{ preview: OrderPreview; skipped: SkippedItem[] }> {
+    const doc = await this.load(this.store, id);
+    if (doc.host_user_id !== host.id) throw new AppError('NOT_THE_HOST', 'Only the host can check out.', 403);
+    if (doc.status !== 'OPEN') throw new AppError('GROUP_LOCKED', 'This group order was already checked out.', 409);
+    const { items } = this.publish(doc);
+    if (items.length === 0) throw new AppError('EMPTY_GROUP', 'Nobody has added a dish yet.', 409);
 
-  await db.collection(COLLECTIONS.groupOrders).doc(groupId).update({
-    participants,
-    items,
-    subtotal,
-    updated_at: now,
-  });
-
-  groupOrderEvents.emit('update', updated);
-  return updated;
-}
-
-export async function updateGroupOrderItemQty(
-  groupId: string,
-  itemId: string,
-  quantity: number
-): Promise<GroupOrder> {
-  const db = getDb();
-  const group = await getGroupOrder(groupId);
-  if (group.status !== 'OPEN') {
-    throw new CommerceError('Group order is closed.', 'GROUP_CLOSED', 400);
-  }
-
-  const qty = Math.floor(quantity);
-  const items =
-    qty <= 0
-      ? group.items.filter((i) => i.id !== itemId)
-      : group.items.map((i) => (i.id === itemId ? { ...i, quantity: Math.min(qty, 20) } : i));
-
-  const subtotal = items.reduce((sum, i) => sum + i.unit_price * i.quantity, 0);
-  const updated_at = new Date().toISOString();
-  await db.collection(COLLECTIONS.groupOrders).doc(groupId).update({ items, subtotal, updated_at });
-
-  const updated = { ...group, items, subtotal, updated_at };
-  groupOrderEvents.emit('update', updated);
-  return updated;
-}
-
-export async function checkoutGroupOrderToHostCart(host: User, groupId: string) {
-  const db = getDb();
-  const group = await getGroupOrder(groupId);
-  if (group.host_user_id !== host.id) {
-    throw new CommerceError('Only the group order host can check out this order.', 'FORBIDDEN', 403);
-  }
-  if (group.items.length === 0) {
-    throw new CommerceError('Group order has no items yet.', 'EMPTY_GROUP', 400);
-  }
-
-  await clearCart(host);
-  const skipped: Array<{ name: string; added_by: string; reason: string }> = [];
-
-  for (const item of group.items) {
-    try {
-      await addToCart(host, item.dish_id, item.quantity, { replace_restaurant: true });
-    } catch (err) {
-      skipped.push({
-        name: item.name,
-        added_by: item.added_by,
-        reason: err instanceof Error ? err.message : 'Blocked by safety profile',
+    const skipped: SkippedItem[] = [];
+    const orderable = items.filter((item) => {
+      const { safe_to_order, blocked_reason } = this.catalogue.dishView(this.catalogue.dish(item.dish_id), host);
+      if (!safe_to_order) skipped.push({ name: item.name, added_by: item.added_by, reason: blocked_reason! });
+      return safe_to_order;
+    });
+    if (orderable.length === 0) {
+      throw new AppError('NOTHING_ORDERABLE', 'None of these dishes fit your diet and allergy profile.', 422, {
+        skipped,
       });
     }
+
+    const portions = Map.groupBy(orderable, (item) => item.dish_id);
+    const wanted = [...portions].map(([dishId, lines]) => ({
+      dishId,
+      name: lines[0]!.name,
+      quantity: lines.reduce((sum, line) => sum + line.quantity, 0),
+    }));
+    // Everything that could fail is checked before the host's current cart is replaced.
+    const tooMany = wanted.find(({ quantity }) => quantity > config.MAX_ITEM_QUANTITY);
+    if (tooMany) {
+      throw new AppError(
+        'INVALID_QUANTITY',
+        `The group wants ${tooMany.quantity} × ${tooMany.name}. The limit is ${config.MAX_ITEM_QUANTITY}.`,
+      );
+    }
+    this.catalogue.assertCanDeliver(this.catalogue.restaurant(doc.restaurant_id), host);
+
+    await this.carts.clear(host);
+    for (const { dishId, quantity } of wanted) await this.carts.add(host, dishId, quantity);
+    const preview = await this.orders.preview(host);
+    await this.edit(id, (current) => ({ ...current, status: 'LOCKED' }));
+    return { preview, skipped };
   }
-
-  const preview = await previewOrder(host);
-  const updated_at = new Date().toISOString();
-  await db.collection(COLLECTIONS.groupOrders).doc(groupId).update({
-    status: 'LOCKED',
-    updated_at,
-  });
-  groupOrderEvents.emit('update', { ...group, status: 'LOCKED', updated_at });
-
-  return { preview, skipped, group_id: groupId };
 }

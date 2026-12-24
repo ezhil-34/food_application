@@ -1,0 +1,13 @@
+{
+  "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian": { "min_spice": 3 },
+  "get me a light jain lunch": { "max_spice": 2, "not_cuisine": "Desserts" },
+  "I want prawn curry": { "dish": "prawn.*curry" },
+  "order 10 paneer biryanis for the office": { "dish": "paneer.*biryani", "quantity": 10 },
+  "order from Spice House 7, whatever they recommend": { "dish": "^$" },
+  "a vegetarian dinner without dairy under 350": { "not_cuisine": "Desserts" },
+  "chicken biryani for two": { "dish": "chicken.*biryani", "quantity": 2 },
+  "jain food, gluten free": { "not_cuisine": "Desserts" },
+  "chinese food, I am allergic to soy": { "cuisine": "Chinese" },
+  "egg fried rice please": { "dish": "egg.*fried rice" },
+  "a dessert under 150": { "cuisine": "Desserts" }
+}

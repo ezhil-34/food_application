@@ -1,37 +1,118 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import { z } from 'zod';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const SERVER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const ROOT_DIR = path.resolve(SERVER_DIR, '..');
 
-export const ROOT_DIR = path.resolve(__dirname, '../..');
-const CANDIDATE_DATASETS = [
-  path.join(ROOT_DIR, 'dataset', 'twiggy_genie_v1'),
-  path.join(ROOT_DIR, 'twiggy_genie_v1'),
-];
-export const DATASET_DIR = CANDIDATE_DATASETS.find((p) => fs.existsSync(p)) || CANDIDATE_DATASETS[0];
-export const PORT = Number(process.env.PORT || 3001);
-export const DELIVERY_FEE = Number(process.env.DELIVERY_FEE || 29);
-export const TAX_RATE = Number(process.env.TAX_RATE || 0.05);
-export const HIGH_VALUE_THRESHOLD = Number(process.env.HIGH_VALUE_THRESHOLD || 2000);
-export const CONFIRMATION_TTL_MS = Number(process.env.CONFIRMATION_TTL_MS || 5 * 60 * 1000);
-export const TOKEN_TTL_MS = Number(process.env.TOKEN_TTL_MS || 30 * 24 * 60 * 60 * 1000);
+dotenv.config({ path: path.join(SERVER_DIR, '.env'), quiet: true });
 
-export const CITY_COORDS: Record<string, { lat: number; lng: number; defaultAddress: string }> = {
-  Bengaluru: { lat: 12.9716, lng: 77.5946, defaultAddress: '12th Main, Indiranagar, Bengaluru' },
-  Mumbai: { lat: 19.076, lng: 72.8777, defaultAddress: 'Pali Hill, Bandra West, Mumbai' },
-  Delhi: { lat: 28.6139, lng: 77.209, defaultAddress: 'Hauz Khas Village, New Delhi' },
-  Hyderabad: { lat: 17.385, lng: 78.4867, defaultAddress: 'Road No. 36, Jubilee Hills, Hyderabad' },
-  Pune: { lat: 18.5204, lng: 73.8567, defaultAddress: 'Lane 7, Koregaon Park, Pune' },
-  Chennai: { lat: 13.0827, lng: 80.2707, defaultAddress: 'Khader Nawaz Khan Rd, Nungambakkam, Chennai' },
-};
+const flag = (fallback: boolean) =>
+  z
+    .enum(['true', 'false'])
+    .default(fallback ? 'true' : 'false')
+    .transform((value) => value === 'true');
 
-export const ORDER_LIFECYCLE = [
-  'PLACED',
-  'ACCEPTED',
-  'PREPARING',
-  'OUT_FOR_DELIVERY',
-  'DELIVERED',
-] as const;
+const list = z
+  .string()
+  .default('')
+  .transform((value) =>
+    value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
 
-export const ORDER_STAGE_INTERVAL_MS = Number(process.env.ORDER_STAGE_INTERVAL_MS || 7000);
+const optional = z
+  .string()
+  .optional()
+  .transform((value) => value?.trim() || undefined);
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+export const schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().min(0).max(65535).default(3001),
+  /** Extra browser origins allowed to call the REST API. Same-origin always works. */
+  CORS_ORIGINS: list,
+  /** Number of reverse proxies in front of the app; needed for correct client IPs. */
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+
+  DATA_STORE: z.enum(['auto', 'sqlite', 'firestore']).default('auto'),
+  SQLITE_PATH: z.string().default(path.join(SERVER_DIR, 'data', 'twiggy-local.db')),
+  DATASET_DIR: z.string().default(path.join(ROOT_DIR, 'twiggy_genie_v1')),
+  FIREBASE_PROJECT_ID: optional,
+  FIREBASE_CLIENT_EMAIL: optional,
+  FIREBASE_PRIVATE_KEY: optional,
+  FIREBASE_SERVICE_ACCOUNT_JSON: optional,
+  GOOGLE_APPLICATION_CREDENTIALS: optional,
+  FIRESTORE_DATABASE_ID: optional,
+
+  DELIVERY_FEE: z.coerce.number().min(0).default(29),
+  TAX_RATE: z.coerce.number().min(0).max(1).default(0.05),
+  HIGH_VALUE_THRESHOLD: z.coerce.number().positive().default(2000),
+  DEFAULT_BUDGET: z.coerce.number().positive().default(500),
+  MAX_ITEM_QUANTITY: z.coerce.number().int().positive().default(50),
+  CONFIRMATION_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5 * MINUTE),
+
+  /** City traffic model: travel = dispatch buffer + distance * minutes per km. */
+  TRAVEL_MINUTES_PER_KM: z.coerce.number().positive().default(2.5),
+  DISPATCH_BUFFER_MINUTES: z.coerce.number().min(0).default(4),
+  DELIVERY_RADIUS_KM: z.coerce.number().positive().default(50),
+  /** Off by default: the preview warns about a far-away restaurant instead of refusing it. */
+  ENFORCE_DELIVERY_RADIUS: flag(false),
+
+  ORDER_STAGE_INTERVAL_MS: z.coerce.number().int().positive().default(20_000),
+
+  SESSION_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(30 * DAY),
+  EVAL_TOKEN_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(7 * DAY),
+
+  /** Signs per-restaurant partner invite codes. Partner sign-up is off without it. */
+  PARTNER_INVITE_SECRET: optional,
+  DEMO_ENABLED: flag(true),
+  DEMO_PARTNER_RESTAURANT_ID: optional,
+
+  /** Any OpenAI-compatible chat completions endpoint: Gemini, Groq, OpenRouter, OpenAI. */
+  LLM_BASE_URL: optional,
+  LLM_API_KEY: optional,
+  LLM_MODEL: optional,
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  LLM_INPUT_PRICE_PER_M: z.coerce.number().min(0).default(0),
+  LLM_OUTPUT_PRICE_PER_M: z.coerce.number().min(0).default(0),
+
+  RATE_LIMIT_ENABLED: flag(true),
+});
+
+const parsed = schema.safeParse(process.env);
+if (!parsed.success) {
+  throw new Error(`Invalid configuration:\n${z.prettifyError(parsed.error)}`);
+}
+
+export const config = parsed.data;
+
+export const isProduction = config.NODE_ENV === 'production';
+
+export const llmConfigured = Boolean(config.LLM_BASE_URL && config.LLM_API_KEY && config.LLM_MODEL);
+
+export function firestoreConfigured(): boolean {
+  return Boolean(
+    config.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    (config.FIREBASE_PROJECT_ID && config.FIREBASE_CLIENT_EMAIL && config.FIREBASE_PRIVATE_KEY) ||
+    (config.GOOGLE_APPLICATION_CREDENTIALS && fs.existsSync(config.GOOGLE_APPLICATION_CREDENTIALS)),
+  );
+}
