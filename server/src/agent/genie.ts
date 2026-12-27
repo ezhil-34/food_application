@@ -4,7 +4,7 @@ import { stricterDiet } from '../lib/guardrails.js';
 import { rupees } from '../lib/pricing.js';
 import { readableId } from '../lib/secrets.js';
 import type { Services } from '../services/index.js';
-import type { ChatMessage, TurnResult, User } from '../types.js';
+import type { ChatMessage, TurnResult, User, UserLlmConfig } from '../types.js';
 import { readConsent, type Consent } from './consent.js';
 import {
   loadConversation,
@@ -26,7 +26,7 @@ import { Understander } from './understand.js';
 export class Genie {
   private readonly understander: Understander;
   private readonly planner: Planner;
-  private readonly llm = llmConfigured ? new LlmAgent() : null;
+  private readonly llm = new LlmAgent();
   private readonly busy = new Set<string>();
 
   constructor(private readonly services: Services) {
@@ -42,17 +42,17 @@ export class Genie {
     return saveConversation(this.services.store, newConversation(user.id));
   }
 
-  async chat(user: User, message: string, emit: Emit = () => {}): Promise<TurnResult> {
+  async chat(user: User, message: string, emit: Emit = () => {}, llmConfig?: UserLlmConfig): Promise<TurnResult> {
     if (this.busy.has(user.id)) throw new AppError('BUSY', 'Genie is still working on your last message.', 409);
     this.busy.add(user.id);
     try {
-      return await this.run(user, message, emit);
+      return await this.run(user, message, emit, llmConfig);
     } finally {
       this.busy.delete(user.id);
     }
   }
 
-  private async run(user: User, message: string, emit: Emit): Promise<TurnResult> {
+  private async run(user: User, message: string, emit: Emit, llmConfig?: UserLlmConfig): Promise<TurnResult> {
     const started = performance.now();
     const conversation = await loadConversation(this.services.store, user.id);
     const understanding = this.understander.read(message);
@@ -76,7 +76,7 @@ export class Genie {
       // "The second one" points at options that only the conversation state knows about.
       if (understanding.act.type === 'choose' && conversation.options.length > 0)
         reply = await this.planner.respond(turn);
-      if (!reply) ({ reply, engine } = await this.think(turn, emit, usage));
+      if (!reply) ({ reply, engine } = await this.think(turn, emit, usage, llmConfig));
       if (engine !== 'llm') emit('token', { text: reply.text });
 
       return await this.finish(turn, reply, { engine, usage, latency_ms: Math.round(performance.now() - started) });
@@ -93,10 +93,15 @@ export class Genie {
     };
   }
 
-  private async think(turn: Turn, emit: Emit, usage: LlmUsage): Promise<{ reply: Reply; engine: 'llm' | 'planner' }> {
-    if (this.llm) {
+  private async think(
+    turn: Turn,
+    emit: Emit,
+    usage: LlmUsage,
+    llmConfig?: UserLlmConfig,
+  ): Promise<{ reply: Reply; engine: 'llm' | 'planner' }> {
+    if (llmConfig || llmConfigured) {
       try {
-        const reply = await this.llm.respond(turn, emit, usage);
+        const reply = await this.llm.respond(turn, emit, usage, llmConfig);
         return { reply: await this.ensurePreview(turn, reply), engine: 'llm' };
       } catch (error) {
         console.warn('Model unavailable:', error instanceof Error ? error.message : error);

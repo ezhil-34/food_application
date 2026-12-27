@@ -13,6 +13,7 @@ export type {
   DishView,
   KitchenMessage,
   KitchenThread,
+  LlmProvider,
   MenuResult,
   Meta,
   Order,
@@ -29,5 +30,6 @@ export type {
   ToolCallTrace,
   TurnResult,
   User,
+  UserLlmConfig,
   VegType,
 } from '../../../server/src/types';

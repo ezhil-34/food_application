@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { rupees } from '../lib/pricing.js';
-import type { DishOption, DishView } from '../types.js';
+import type { DishOption, DishView, UserLlmConfig } from '../types.js';
 import { toOption } from './conversation.js';
 import type { Emit, Toolbox } from './toolbox.js';
 import { complete, LlmError, type LlmMessage, type LlmTool, type LlmUsage } from './llm.js';
@@ -77,7 +77,7 @@ export function dishesNamedIn(text: string, seen: Iterable<DishView>): DishOptio
 const OFFER = /\?|\b(?:instead|alternatives?|offers?|could try|recommend|suggest)\b/i;
 
 export class LlmAgent {
-  async respond(turn: Turn, emit: Emit, usage: LlmUsage): Promise<Reply> {
+  async respond(turn: Turn, emit: Emit, usage: LlmUsage, llmConfig?: UserLlmConfig): Promise<Reply> {
     const { tools, conversation, message } = turn;
     const available = await this.toolsFor(tools);
     const seen = new Map<string, DishView>();
@@ -92,7 +92,7 @@ export class LlmAgent {
         content,
         toolCalls,
         usage: used,
-      } = await complete(messages, available, (text) => emit('token', { text }));
+      } = await complete(messages, available, (text) => emit('token', { text }), llmConfig);
       usage.input_tokens += used.input_tokens;
       usage.output_tokens += used.output_tokens;
 

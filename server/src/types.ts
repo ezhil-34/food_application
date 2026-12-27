@@ -7,6 +7,17 @@ export type VegType = (typeof VEG_TYPES)[number];
 export const ROLES = ['user', 'partner'] as const;
 export type Role = (typeof ROLES)[number];
 
+export const LLM_PROVIDERS = ['gemini', 'claude', 'openrouter', 'groq', 'openai', 'custom'] as const;
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
+
+/** Per-request LLM credentials supplied from the UI. Never persisted or logged. */
+export interface UserLlmConfig {
+  provider: LlmProvider;
+  apiKey: string;
+  model?: string;
+  baseUrl?: string;
+}
+
 export const ORDER_STATUSES = [
   'PLACED',
   'ACCEPTED',

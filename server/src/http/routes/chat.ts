@@ -20,16 +20,18 @@ export function chatRoutes(genie: Genie): Router {
   });
 
   router.post('/', chatLimiter, async (req, res) => {
-    const { message } = z.object({ message: schemas.messageText }).parse(req.body);
+    const { message, llm } = z
+      .object({ message: schemas.messageText, llm: schemas.llmConfig.optional() })
+      .parse(req.body);
     const user = currentUser(req);
     if (!req.accepts(['json', 'text/event-stream']) || !req.get('accept')?.includes('text/event-stream')) {
-      res.json(await genie.chat(user, message));
+      res.json(await genie.chat(user, message, undefined, llm));
       return;
     }
 
     const stream = openEventStream(req, res);
     try {
-      const result = await genie.chat(user, message, stream.send);
+      const result = await genie.chat(user, message, stream.send, llm);
       stream.send('done', result);
     } catch (error) {
       if (!(error instanceof AppError)) console.error('Chat turn failed:', error);

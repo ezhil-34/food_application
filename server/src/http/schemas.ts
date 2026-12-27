@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { config } from '../config.js';
-import { DIETS, ROLES, type Diet } from '../types.js';
+import { DIETS, LLM_PROVIDERS, ROLES, type Diet } from '../types.js';
 
 const DIET_ALIASES: Record<string, Diet> = {
   vegetarian: 'veg',
@@ -77,3 +77,10 @@ export const deliveryCode = z
 
 export const id = z.string().trim().min(1).max(80);
 export const messageText = z.string().trim().min(1).max(1000);
+
+export const llmConfig = z.object({
+  provider: z.enum(LLM_PROVIDERS),
+  apiKey: z.string().trim().min(1).max(300),
+  model: z.string().trim().max(120).optional(),
+  baseUrl: z.string().trim().max(300).optional(),
+});

@@ -1,5 +1,7 @@
+import { KeyRound } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Composer } from '../components/Composer';
+import { loadLlmConfig, LlmSettings, providerLabel, saveLlmConfig } from '../components/LlmSettings';
 import { MatchboxLabel } from '../components/MatchboxLabel';
 import { ToolTrace, type LiveCall } from '../components/ToolTrace';
 import { Tracker } from '../components/Tracker';
@@ -8,7 +10,7 @@ import { api, chat } from '../lib/api';
 import { rupees } from '../lib/format';
 import { useSession } from '../lib/session';
 import { speak, type SpokenLanguage } from '../lib/speech';
-import type { ChatMessage, DishOption, Suggestion } from '../lib/types';
+import type { ChatMessage, DishOption, Suggestion, UserLlmConfig } from '../lib/types';
 
 const ORDINALS = ['first', 'second', 'third'];
 
@@ -145,13 +147,22 @@ function Welcome({ onSend }: { onSend: (text: string) => void }) {
 }
 
 export function Chat() {
-  const { setCart, setPreview, upsertOrder } = useSession();
+  const { meta, setCart, setPreview, upsertOrder } = useSession();
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [failed, setFailed] = useState<{ text: string; reason: string } | null>(null);
   const [language, setLanguage] = useState<SpokenLanguage>('en-IN');
   const [aloud, setAloud] = useState(false);
+  const [llmConfig, setLlmConfig] = useState<UserLlmConfig | null>(() => loadLlmConfig());
+  const [showLlmSettings, setShowLlmSettings] = useState(false);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
+
+  const updateLlmConfig = useCallback((next: UserLlmConfig | null) => {
+    setLlmConfig(next);
+    saveLlmConfig(next);
+    setFallbackNotice(null);
+  }, []);
 
   useEffect(() => {
     void api.history().then(
@@ -170,6 +181,7 @@ export function Chat() {
   const send = useCallback(
     async (text: string, spoken = false) => {
       setFailed(null);
+      setFallbackNotice(null);
       setLive({ text: '', calls: [] });
       const mine: ChatMessage = {
         id: crypto.randomUUID(),
@@ -180,18 +192,27 @@ export function Chat() {
       setMessages((current) => [...(current ?? []), mine]);
       const update = (change: (turn: LiveTurn) => LiveTurn) => setLive((turn) => turn && change(turn));
       try {
-        const turn = await chat(text, (event, data) => {
-          if (event === 'tool_start') update((t) => ({ ...t, calls: [...t.calls, data as LiveCall] }));
-          if (event === 'tool_end') {
-            const done = data as NonNullable<LiveCall['done']>;
-            update((t) => ({ ...t, calls: t.calls.map((call) => (call.id === done.id ? { ...call, done } : call)) }));
-          }
-          if (event === 'token') update((t) => ({ ...t, text: t.text + (data as { text: string }).text }));
-          if (event === 'token_reset') update((t) => ({ ...t, text: '' }));
-          if (event === 'cart') setCart(data as Parameters<typeof setCart>[0]);
-          if (event === 'preview') setPreview(data as Parameters<typeof setPreview>[0]);
-          if (event === 'order') upsertOrder(data as Parameters<typeof upsertOrder>[0]);
-        });
+        const turn = await chat(
+          text,
+          (event, data) => {
+            if (event === 'tool_start') update((t) => ({ ...t, calls: [...t.calls, data as LiveCall] }));
+            if (event === 'tool_end') {
+              const done = data as NonNullable<LiveCall['done']>;
+              update((t) => ({ ...t, calls: t.calls.map((call) => (call.id === done.id ? { ...call, done } : call)) }));
+            }
+            if (event === 'token') update((t) => ({ ...t, text: t.text + (data as { text: string }).text }));
+            if (event === 'token_reset') update((t) => ({ ...t, text: '' }));
+            if (event === 'cart') setCart(data as Parameters<typeof setCart>[0]);
+            if (event === 'preview') setPreview(data as Parameters<typeof setPreview>[0]);
+            if (event === 'order') upsertOrder(data as Parameters<typeof upsertOrder>[0]);
+          },
+          llmConfig,
+        );
+        if (llmConfig && turn.engine === 'planner') {
+          setFallbackNotice(
+            `${providerLabel(llmConfig.provider)} couldn't be reached with that key — answered using the local planner.`,
+          );
+        }
         setMessages((current) => [...(current ?? []), turn.message]);
         if (aloud || spoken) speak(turn.reply, language);
       } catch (error) {
@@ -204,7 +225,7 @@ export function Chat() {
         );
       }
     },
-    [aloud, language, setCart, setPreview, upsertOrder],
+    [aloud, language, llmConfig, setCart, setPreview, upsertOrder],
   );
 
   if (!messages) return null;
@@ -244,6 +265,33 @@ export function Chat() {
         <div ref={end} className="scroll-mb-44" />
       </div>
       <div className="sticky bottom-0 z-10 -mx-4 border-t-2 border-line bg-ground px-4 pb-3 pt-3 max-lg:bottom-[calc(3.9rem+env(safe-area-inset-bottom))]">
+        {showLlmSettings && (
+          <LlmSettings
+            value={llmConfig}
+            serverDefaultModel={meta.assistant.engine === 'llm' ? meta.assistant.model : null}
+            onChange={updateLlmConfig}
+            onClose={() => setShowLlmSettings(false)}
+          />
+        )}
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[0.9rem] text-ink-2">
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 underline underline-offset-4 hover:text-ink"
+            onClick={() => setShowLlmSettings((open) => !open)}
+          >
+            <KeyRound size={14} aria-hidden />
+            {llmConfig
+              ? `Using ${providerLabel(llmConfig.provider)}${llmConfig.model ? ` (${llmConfig.model})` : ''}`
+              : meta.assistant.engine === 'llm'
+                ? `Using server LLM (${meta.assistant.model ?? 'configured'}) — add your key`
+                : 'Using local planner — add API key'}
+          </button>
+          {fallbackNotice && (
+            <span role="status" className="text-chilli">
+              {fallbackNotice}
+            </span>
+          )}
+        </div>
         <Composer
           busy={live !== null}
           language={language}

@@ -24,6 +24,7 @@ import type {
   Suggestion,
   TurnResult,
   User,
+  UserLlmConfig,
   VegType,
 } from './types';
 
@@ -223,8 +224,10 @@ export interface ChatEvents {
 export async function chat(
   message: string,
   onEvent: <E extends keyof ChatEvents>(event: E, data: ChatEvents[E]) => void,
+  llm?: UserLlmConfig | null,
 ): Promise<TurnResult> {
-  const response = await send('POST', '/chat', { body: { message }, headers: { Accept: 'text/event-stream' } });
+  const body = llm ? { message, llm } : { message };
+  const response = await send('POST', '/chat', { body, headers: { Accept: 'text/event-stream' } });
   let buffer = '';
   for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
     buffer += chunk;
