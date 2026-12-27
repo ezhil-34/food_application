@@ -11,11 +11,13 @@ import {
 } from './types.js';
 
 const INDEXED_FIELDS: Partial<Record<Collection, string[]>> = {
-  users: ['email'],
+  users: ['email', 'restaurant_id'],
   sessions: ['user_id'],
   orders: ['user_id', 'restaurant_id', 'status'],
   kitchen_messages: ['user_id', 'restaurant_id'],
+  kitchen_reads: ['user_id', 'restaurant_id'],
   group_orders: ['host_user_id'],
+  handovers: ['rider_token'],
 };
 
 const MAX_ATTEMPTS = 8;

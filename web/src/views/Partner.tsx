@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { CodeForm } from '../components/CodeForm';
 import { KitchenChat } from '../components/KitchenChat';
 import { MatchboxLabel } from '../components/MatchboxLabel';
+import { ThreadList } from '../components/ThreadList';
 import { Wordmark } from '../components/Wordmark';
-import { Field, Problem, Spinner, VegMark } from '../components/ui';
+import { CopyButton, Field, Problem, Spinner, VegMark } from '../components/ui';
 import { api } from '../lib/api';
 import { isActive, plural, rupees, STAGES, STATUS_LABELS, timeOf } from '../lib/format';
 import { useAction } from '../lib/hooks';
@@ -13,8 +15,53 @@ const NEXT_ACTION: Partial<Record<Order['status'], string>> = {
   PLACED: 'Accept',
   ACCEPTED: 'Start cooking',
   PREPARING: 'Hand to rider',
-  OUT_FOR_DELIVERY: 'Mark delivered',
 };
+
+/** The food is with the rider. The customer's code finishes the order. */
+function Handover({ order }: { order: Order }) {
+  const { meta, upsertOrder } = useSession();
+  const [link, setLink] = useState<string | null>(null);
+  const [failing, setFailing] = useState(false);
+  const share = useAction(async () =>
+    setLink(`${window.location.origin}/d/${(await api.partner.riderToken(order.id)).token}`),
+  );
+  useEffect(() => void share.run(), [share.run]);
+  const fail = useAction(async (reason: string) =>
+    upsertOrder((await api.partner.undelivered(order.id, reason)).order),
+  );
+  return (
+    <div className="space-y-3 pt-1 font-sans">
+      <CodeForm
+        digits={meta.delivery_code_length}
+        onSubmit={async (code) => upsertOrder((await api.partner.handOver(order.id, code)).order)}
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        {link && <CopyButton text={link} label="Copy rider's link" />}
+        <button type="button" className="underline underline-offset-4" onClick={() => setFailing(!failing)}>
+          {failing ? 'Go back' : "Couldn't deliver"}
+        </button>
+      </div>
+      {share.error && <Problem onRetry={() => void share.run()}>{share.error}</Problem>}
+      {failing && (
+        <form
+          className="space-y-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void fail.run(String(new FormData(event.currentTarget).get('reason')));
+          }}
+        >
+          <Field label="What happened?" hint="The customer sees this. The order is cancelled.">
+            <input name="reason" required minLength={3} maxLength={200} className="field" />
+          </Field>
+          <button type="submit" className="btn btn-go btn-sm" disabled={fail.busy}>
+            Cancel the order
+          </button>
+          {fail.error && <Problem>{fail.error}</Problem>}
+        </form>
+      )}
+    </div>
+  );
+}
 
 function OrderSlip({ order, onMessage }: { order: Order; onMessage: () => void }) {
   const { upsertOrder } = useSession();
@@ -38,15 +85,18 @@ function OrderSlip({ order, onMessage }: { order: Order; onMessage: () => void }
         <span>{STATUS_LABELS[order.status]}</span>
         <span>{rupees(order.total)}</span>
       </p>
+      {order.status === 'OUT_FOR_DELIVERY' && <Handover order={order} />}
       <div className="flex gap-2 pt-1 font-sans">
-        <button
-          type="button"
-          className="btn btn-ink btn-sm grow"
-          disabled={advance.busy}
-          onClick={() => void advance.run()}
-        >
-          {NEXT_ACTION[order.status]}
-        </button>
+        {NEXT_ACTION[order.status] && (
+          <button
+            type="button"
+            className="btn btn-ink btn-sm grow"
+            disabled={advance.busy}
+            onClick={() => void advance.run()}
+          >
+            {NEXT_ACTION[order.status]}
+          </button>
+        )}
         <button type="button" className="btn btn-sm" onClick={onMessage}>
           Message
         </button>
@@ -135,15 +185,16 @@ function AddDish({ onAdded }: { onAdded: () => void }) {
 
 /** The kitchen's side: live orders, messages and the menu for one restaurant. */
 export function Partner() {
-  const { user, orders, upsertOrder, latestKitchenMessage, signOut } = useSession();
+  const { user, orders, threads, upsertOrder, signOut } = useSession();
   const [board, setBoard] = useState<PartnerDashboard | null>(null);
   const [customer, setCustomer] = useState<{ id: string; name: string } | null>(null);
+  const messages = useRef<HTMLElement>(null);
   const load = useAction(async () => {
     const dashboard = await api.partner.dashboard();
     setBoard(dashboard);
     dashboard.orders.forEach(upsertOrder);
   });
-  useEffect(() => void load.run(), [load.run, latestKitchenMessage]);
+  useEffect(() => void load.run(), [load.run]);
   const toggle = useAction(async () => {
     await api.partner.setOpen(!board!.restaurant.is_open);
     await load.run();
@@ -159,7 +210,7 @@ export function Partner() {
         )}
       </main>
     );
-  const { restaurant, dishes, threads, read_only } = board;
+  const { restaurant, dishes, read_only } = board;
   const open = orders.filter(({ status }) => isActive(status));
   const delivered = orders.filter(({ status }) => status === 'DELIVERED');
 
@@ -207,41 +258,29 @@ export function Partner() {
             <OrderSlip
               key={order.id}
               order={order}
-              onMessage={() => setCustomer({ id: order.user_id, name: order.user_name })}
+              onMessage={() => {
+                setCustomer({ id: order.user_id, name: order.user_name });
+                messages.current?.scrollIntoView({ block: 'start' });
+              }}
             />
           ))}
         </ul>
       </section>
 
-      <section className="grid gap-6 lg:grid-cols-[18rem_1fr]">
+      <section ref={messages} className="grid scroll-mt-4 gap-6 lg:grid-cols-[18rem_1fr]">
         <div>
           <h2 className="label mb-3 text-lg">Messages</h2>
           {threads.length === 0 && <p className="text-ink-2">Nobody has written yet.</p>}
-          <ul className="space-y-2">
-            {threads.map((thread) => (
-              <li key={thread.user_id}>
-                <button
-                  type="button"
-                  className={`w-full border-2 px-3 py-2 text-left ${customer?.id === thread.user_id ? 'border-ink bg-paper' : 'border-line hover:border-ink'}`}
-                  onClick={() => setCustomer({ id: thread.user_id, name: thread.user_name })}
-                >
-                  <span className="label">{thread.user_name}</span>
-                  <span className="block truncate text-ink-2">{thread.last_message}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <ThreadList
+            items={threads.map((thread) => ({ ...thread, id: thread.user_id, name: thread.user_name }))}
+            selected={customer?.id ?? null}
+            onSelect={(id, name) => setCustomer({ id, name })}
+          />
         </div>
         {customer && (
           <div className="frame p-5">
             <h3 className="label mb-3 text-lg">{customer.name}</h3>
-            <KitchenChat
-              me="partner"
-              restaurantId={user.restaurant_id!}
-              customerId={customer.id}
-              load={() => api.partner.thread(customer.id)}
-              send={(text) => api.partner.message(customer.id, text)}
-            />
+            <KitchenChat restaurantId={user.restaurant_id!} customerId={customer.id} />
           </div>
         )}
       </section>

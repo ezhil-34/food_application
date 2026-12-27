@@ -11,7 +11,7 @@ import type { Order } from '../lib/types';
 const contents = (order: Order) => joinWords(order.items.map(({ quantity, name }) => `${quantity} × ${name}`));
 
 function Active({ order }: { order: Order }) {
-  const { upsertOrder, cuisineOf } = useSession();
+  const { upsertOrder, cuisineOf, go } = useSession();
   const [sure, setSure] = useState(false);
   const cancel = useAction(async () => upsertOrder((await api.cancel(order.id)).order));
   return (
@@ -31,9 +31,12 @@ function Active({ order }: { order: Order }) {
           {contents(order)}. {rupees(order.total)} to {order.delivery_address}.
         </p>
         <Tracker order={order} />
-        {canCancel(order.status) && (
-          <div className="flex flex-wrap items-center gap-2.5">
-            {sure ? (
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button type="button" className="btn btn-sm" onClick={() => go(`/inbox/${order.restaurant_id}`)}>
+            Message the restaurant
+          </button>
+          {canCancel(order.status) &&
+            (sure ? (
               <>
                 <span>Cancel this order?</span>
                 <button
@@ -52,9 +55,8 @@ function Active({ order }: { order: Order }) {
               <button type="button" className="btn btn-sm" onClick={() => setSure(true)}>
                 Cancel order
               </button>
-            )}
-          </div>
-        )}
+            ))}
+        </div>
         {cancel.error && <Problem>{cancel.error}</Problem>}
       </div>
     </li>
@@ -99,10 +101,14 @@ export function Orders() {
                   <p className="label">{order.restaurant_name}</p>
                   <p>{contents(order)}</p>
                   <p className="text-ink-2">
-                    {STATUS_LABELS[order.status]}, {dateOf(order.created_at)}
+                    {order.status === 'CANCELLED' ? order.status_history.at(-1)!.note : STATUS_LABELS[order.status]},{' '}
+                    {dateOf(order.created_at)}
                   </p>
                 </div>
                 <span className="label">{rupees(order.total)}</span>
+                <button type="button" className="btn btn-sm" onClick={() => go(`/inbox/${order.restaurant_id}`)}>
+                  Message
+                </button>
                 <button
                   type="button"
                   className="btn btn-sm"

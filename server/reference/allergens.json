@@ -1,0 +1,44 @@
+{
+  "allergens": {
+    "peanut": {
+      "tracked": true,
+      "names": ["peanut", "peanut butter", "groundnut", "moongfali", "mungfali"],
+      "ingredients": []
+    },
+    "tree_nut": {
+      "tracked": true,
+      "names": ["tree nut", "treenut"],
+      "ingredients": ["almond", "cashew", "walnut", "pistachio", "hazelnut", "badam", "kaju", "pista", "akhrot"]
+    },
+    "dairy": {
+      "tracked": true,
+      "names": ["dairy", "milk", "lactose", "doodh"],
+      "ingredients": [
+        "paneer",
+        "cheese",
+        "butter",
+        "ghee",
+        "curd",
+        "dahi",
+        "cream",
+        "malai",
+        "yogurt",
+        "buttermilk",
+        "whey"
+      ]
+    },
+    "gluten": { "tracked": true, "names": ["gluten", "wheat", "maida", "atta"], "ingredients": [] },
+    "soy": { "tracked": true, "names": ["soy", "soya", "soybean"], "ingredients": ["tofu"] },
+    "egg": { "tracked": true, "names": ["egg", "anda", "ande"], "ingredients": ["omelette"] },
+    "shellfish": {
+      "tracked": true,
+      "names": ["shellfish", "shell fish", "crustacean"],
+      "ingredients": ["prawn", "shrimp", "crab", "lobster", "jhinga"]
+    },
+    "fish": { "tracked": true, "names": ["fish", "machli", "machhi"], "ingredients": ["surmai", "pomfret"] }
+  },
+  "groups": {
+    "nut": ["peanut", "tree_nut"],
+    "seafood": ["shellfish", "fish"]
+  }
+}

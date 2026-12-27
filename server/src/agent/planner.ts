@@ -1,17 +1,19 @@
 import { config } from '../config.js';
 import { allergenLabel } from '../lib/allergens.js';
+import { MENU } from '../lib/reference.js';
 import { dietLabel } from '../lib/guardrails.js';
 import { billFor, rupees } from '../lib/pricing.js';
 import type { ToolInput } from '../mcp/tools.js';
 import type { Services } from '../services/index.js';
 import { words } from '../services/catalogue.js';
 import type { CartLineView, CartView, DishOption, DishView, Order, ReplyKind, User } from '../types.js';
-import { toOption, type Conversation, type Pending } from './conversation.js';
+import { toOption, type Conversation, type Pending, type Portion } from './conversation.js';
 import type { Language } from './lexicon.js';
 import type { Toolbox } from './toolbox.js';
 import {
   isActionable,
   mergeRequests,
+  onlyLeavesOut,
   type Act,
   type OrderRequest,
   type Understander,
@@ -42,13 +44,16 @@ type SearchInput = ToolInput<'search_restaurants'>;
 const MAX_OPTIONS = 3;
 const ADDS_TO_CART = /\b(add|also|aur|too|as well|along with|plus)\b|^\s*(and|with)\b/i;
 /** Left out when someone asks for lunch or dinner rather than something sweet. */
-const SWEET_CUISINE = 'Desserts';
+const SWEET_CUISINE = MENU.sweet_cuisine;
 
 interface Found {
   dishes: DishView[];
   blocked: { count: number; reasons: string[] };
   closest: { dishes: DishView[]; dropped: string[] } | null;
 }
+
+const FAR_AWAY = / km from your address/;
+export const farAwayWarning = (warnings: string[]) => warnings.find((warning) => FAR_AWAY.test(warning)) ?? '';
 
 const say = (language: Language, en: string, hi: string) => (language === 'hinglish' ? hi : en);
 const joinWords = (items: string[], last = 'and') =>
@@ -86,7 +91,7 @@ export class Planner {
       case 'cancel_order':
         return this.cancelOrder(turn);
       case 'usual':
-        return this.usual(turn, act.at);
+        return this.usual(turn, act.at, act.repeat);
       case 'set_quantity':
       case 'change_quantity':
       case 'remove':
@@ -133,12 +138,59 @@ export class Planner {
     }
   }
 
-  private noted({ language, user, conversation }: Turn): Reply {
+  /** A no to whatever was on offer. The cart stays as it is. */
+  declined({ language, conversation }: Turn): Reply {
+    const hadPreview = conversation.pending?.kind === 'place';
+    return {
+      kind: 'info',
+      text: hadPreview
+        ? say(
+            language,
+            "I haven't ordered. Your cart is still here if you want to change it.",
+            'Order nahi kiya. Cart waise hi rakha hai.',
+          )
+        : say(
+            language,
+            'Okay, leaving that. What else should I look for?',
+            'Theek hai, rehne dete hain. Aur kya dekhoon?',
+          ),
+    };
+  }
+
+  /** Takes out dishes the user has just ruled out, by name or because they are no longer safe. */
+  private async leaveOut(turn: Turn, cart: CartView, terms: string[], otherwise: string): Promise<Reply> {
+    const { language } = turn;
+    const menu = await turn.tools.call('get_menu', { restaurant_id: cart.restaurant_id!, include_unsafe: true });
+    if (!menu.ok) return { kind: 'info', text: menu.message };
+    const reasons = new Map(menu.data.dishes.map(({ id, blocked_reason }) => [id, blocked_reason]));
+    const isOut = (item: CartLineView) =>
+      Boolean(reasons.get(item.dish_id)) || terms.some((term) => words(item.name).includes(term));
+    const out = cart.items.filter(isOut);
+    if (out.length === 0) return this.preview(turn, otherwise);
+
+    for (const { dish_id } of out) await turn.tools.call('update_cart_item', { dish_id, quantity: 0 });
+    const names = joinWords(out.map(({ name }) => name));
+    const why = out.flatMap(({ dish_id }) => reasons.get(dish_id) ?? []).join(' ');
+    const lead = [say(language, `I took out ${names}.`, `${names} hata diya.`), why].filter(Boolean).join(' ');
+    if (out.length < cart.items.length) return this.preview(turn, lead, null);
+    return {
+      kind: 'question',
+      text: `${lead} ${say(language, 'Your cart is empty. What would you like instead?', 'Cart khaali hai. Ab kya mangwaun?')}`,
+      focus_dish_id: null,
+    };
+  }
+
+  private async noted(turn: Turn): Promise<Reply> {
+    const { language, user, conversation } = turn;
     const { diet, allergens } = conversation.stated;
     const rules = joinWords([
       ...(diet ? [dietLabel(user.diet)] : []),
       ...allergens.map((id) => `no ${allergenLabel(id)}`),
     ]);
+    const cart = await this.cart(turn);
+    if (cart) {
+      return this.leaveOut(turn, cart, [], say(language, `Got it: ${rules}.`, `Theek hai: ${rules}.`));
+    }
     return {
       kind: 'question',
       text: say(
@@ -271,7 +323,204 @@ export class Planner {
     };
   }
 
+  /** Food can't cross cities, so this says so and looks near the user instead. */
+  private async otherCity(turn: Turn, request: OrderRequest, actionable: boolean): Promise<Reply> {
+    const { language, user } = turn;
+    const { city, ...here } = request;
+    const lead = say(
+      language,
+      `Your address is in ${user.city}, so I can't order from ${city}. You can change your city in your profile.`,
+      `Aapka address ${user.city} mein hai, isliye ${city} se order nahi ho sakta. Shehar profile mein badal sakte ho.`,
+    );
+    const elsewhere = Boolean(here.restaurant_id || here.restaurant_guess);
+    const found = actionable && !elsewhere ? await this.findAny(turn, this.filtersFor(here), here) : null;
+    if (found && typeof found !== 'string' && found.dishes.length > 0) {
+      return this.offer(turn, found.dishes, here.quantity ?? 1, lead);
+    }
+    return {
+      kind: 'question',
+      text: `${lead} ${say(language, `What would you like in ${user.city}?`, `${user.city} mein kya khaoge?`)}`,
+    };
+  }
+
+  /** Several dishes in one message. An order comes from one kitchen, so this looks for one that has them all. */
+  private async orderSeveral(turn: Turn, request: OrderRequest): Promise<Reply> {
+    const { language, user } = turn;
+    const { query: _query, max_total: _total, quantity: _portions, ...filters } = this.filtersFor(request);
+    const found: Array<{
+      name: string;
+      quantity: number;
+      menus: Map<string, DishView[]>;
+      best: DishView[];
+      blocked: Found['blocked'];
+    }> = [];
+    for (const { terms, quantity } of request.all_of!) {
+      const result = await turn.tools.call('search_restaurants', {
+        ...filters,
+        query: terms.join(' '),
+        limit: 50,
+        dishes_per_restaurant: 10,
+      });
+      if (!result.ok) return { kind: 'info', text: result.message };
+      // "Masala dosa" should be a Masala Dosa before it is a Mysore Masala Dosa.
+      const nameLength = (dish: DishView) => words(dish.name.replace(/\([^)]*\)/g, '')).length;
+      const menus = new Map(
+        result.data.restaurants.map(({ id, top_dishes }) => [
+          id,
+          top_dishes
+            .filter(({ name }) => !request.exclude_terms.some((term) => words(name).includes(term)))
+            .sort((a, b) => nameLength(a) - nameLength(b)),
+        ]),
+      );
+      const best = [...menus.values()].flatMap((dishes) => dishes.slice(0, 1));
+      found.push({ name: terms.join(' '), quantity, menus, best, blocked: result.data.blocked });
+    }
+
+    const cart = await this.cart(turn);
+    const limit = request.max_total ?? user.budget;
+    const totalOf = (dishes: DishView[]) =>
+      billFor(dishes.reduce((sum, dish, i) => sum + dish.price * found[i]!.quantity, 0)).total;
+    const kitchens = [...found[0]!.menus.keys()]
+      .filter((id) => !request.restaurant_id || id === request.restaurant_id)
+      .flatMap((id) => {
+        const menus = found.map((dish) => dish.menus.get(id) ?? []);
+        if (menus.some((dishes) => dishes.length === 0)) return [];
+        const best = menus.map((dishes) => dishes[0]!);
+        const cheapest = menus.map((dishes) => dishes.reduce((a, b) => (b.price < a.price ? b : a)));
+        const picks = totalOf(best) > limit && totalOf(cheapest) <= limit ? cheapest : best;
+        const chosen = request.max_total && totalOf(picks) > limit ? cheapest : picks;
+        const rating = chosen.reduce((sum, dish) => sum + dish.rating, 0);
+        return [{ chosen, rating, total: totalOf(chosen), current: id === cart?.restaurant_id }];
+      })
+      .sort(
+        (a, b) =>
+          Number(b.current) - Number(a.current) ||
+          Number(b.total <= limit) - Number(a.total <= limit) ||
+          b.rating - a.rating,
+      );
+
+    const [kitchen] = kitchens;
+    if (kitchen) {
+      const items = kitchen.chosen.map((dish, i) => ({ option: toOption(dish), quantity: found[i]!.quantity }));
+      if (!request.max_total || kitchen.total <= request.max_total) {
+        return this.addSeveral(turn, items, { unverifiable: request.unverifiable });
+      }
+      const names = joinWords(items.map(({ option, quantity }) => `${quantity} × ${option.name}`));
+      const from = items[0]!.option.restaurant_name;
+      return {
+        kind: 'question',
+        text: say(
+          language,
+          `Nothing with all of that fits ${rupees(limit)}. The closest is ${names} from ${from}, ${rupees(kitchen.total)} in all. Say yes to add it.`,
+          `Yeh sab ${rupees(limit)} mein nahi mil raha. Sabse paas: ${from} se ${names}, kul ${rupees(kitchen.total)}. Haan bolo to add kar doon.`,
+        ),
+        pending: { kind: 'add_several', items, replace: false },
+      };
+    }
+
+    const city = request.city ?? user.city;
+    const blocked = found.find(({ best, blocked: { count } }) => best.length === 0 && count > 0);
+    const missing = found.filter(({ best }) => best.length === 0);
+    const here = request.restaurant_id ? this.services.catalogue.restaurant(request.restaurant_id).name : null;
+    const everything = joinWords(found.map(({ name }) => name));
+    const limited = this.limitsIn({ ...request, max_total: undefined }, language).length > 0;
+    const lead = blocked
+      ? say(
+          language,
+          `I won't order ${blocked.name}. ${blocked.blocked.reasons[0]}`,
+          `${blocked.name} order nahi karunga. ${blocked.blocked.reasons[0]}`,
+        )
+      : missing.length > 0
+        ? say(
+            language,
+            `I can't find ${joinWords(
+              missing.map(({ name }) => name),
+              'or',
+            )} in ${city}${limited ? ' within those limits' : ''}.`,
+            `${city} mein ${joinWords(
+              missing.map(({ name }) => name),
+              'ya',
+            )} nahi mila.`,
+          )
+        : say(
+            language,
+            `${here ?? `No single restaurant in ${city}`} ${here ? "doesn't have" : 'has'} ${everything}${here ? ' together' : ', and one order comes from one restaurant'}.`,
+            `${here ?? `${city} ke kisi ek restaurant`} mein ${everything} saath mein nahi hai, aur ek order ek hi restaurant se hota hai.`,
+          );
+    const available = found.filter(({ best }) => best.length > 0);
+    return this.offer(
+      turn,
+      available.flatMap(({ best }) => best.slice(0, 1)),
+      available[0]?.quantity ?? 1,
+      lead,
+      blocked ? 'refusal' : 'question',
+    );
+  }
+
+  /** Adds several dishes from one restaurant. A dish that is refused is named, and the rest still go in. */
+  async addSeveral(
+    turn: Turn,
+    items: Portion[],
+    extra: { replaceCart?: boolean; unverifiable?: string[] } = {},
+  ): Promise<Reply> {
+    const { language } = turn;
+    const names = (portions: Portion[]) =>
+      joinWords(portions.map(({ option, quantity }) => `${quantity} × ${option.name}`));
+    const added: Portion[] = [];
+    const problems: string[] = [];
+    let refused = false;
+    for (const item of items) {
+      const result = await turn.tools.call('add_to_cart', {
+        dish_id: item.option.dish_id,
+        quantity: item.quantity,
+        replace_restaurant: added.length === 0 && (extra.replaceCart ?? false),
+      });
+      if (result.ok) {
+        added.push(item);
+        continue;
+      }
+      if (result.code === 'DIFFERENT_RESTAURANT') {
+        const from = item.option.restaurant_name;
+        return {
+          kind: 'question',
+          text: say(
+            language,
+            `I found ${names(items)} at ${from}. Your cart already has food from another restaurant, and one order can't mix them. Should I switch to this?`,
+            `${from} mein ${names(items)} mil gaya. Cart mein doosre restaurant ka khana hai, aur ek order mein ek hi restaurant hota hai. Isse badal doon?`,
+          ),
+          pending: { kind: 'add_several', items, replace: true },
+        };
+      }
+      refused ||= result.code.endsWith('_VIOLATION');
+      problems.push(result.message);
+    }
+    const notes = [...new Set(problems)].join(' ');
+    const [last] = added.slice(-1);
+    if (!last) return { kind: refused ? 'refusal' : 'info', text: notes };
+    const lead = say(
+      language,
+      `${names(added)} from ${last.option.restaurant_name}.`,
+      `${last.option.restaurant_name} se ${names(added)}.`,
+    );
+    return this.preview(
+      turn,
+      [lead, notes, this.caution(language, extra.unverifiable)].filter(Boolean).join(' '),
+      last.option.dish_id,
+    );
+  }
+
   private async order(turn: Turn, request: OrderRequest, actionable: boolean): Promise<Reply> {
+    if (request.city && request.city !== turn.user.city) return this.otherCity(turn, request, actionable);
+    // "Ok, but no sambar" is about the food already in the cart, not a request for something else.
+    if (onlyLeavesOut(request) && !/\b(something|anything|food|dish)\b/i.test(turn.message)) {
+      const cart = await this.cart(turn);
+      const avoided = [
+        ...request.exclude_terms,
+        ...request.unverifiable,
+        ...(request.no_onion_garlic ? ['onion', 'garlic'] : []),
+      ];
+      if (cart) return this.leaveOut(turn, cart, request.exclude_terms, this.caution(turn.language, avoided));
+    }
     if (!actionable) {
       return {
         kind: 'question',
@@ -279,7 +528,8 @@ export class Planner {
         pending: { kind: 'details', request },
       };
     }
-    if ((request.quantity ?? 1) > config.MAX_ITEM_QUANTITY) {
+    const largest = Math.max(request.quantity ?? 1, ...(request.all_of ?? []).map(({ quantity }) => quantity));
+    if (largest > config.MAX_ITEM_QUANTITY) {
       return {
         kind: 'question',
         text: say(
@@ -291,6 +541,7 @@ export class Planner {
     }
     if (request.restaurant_guess) return this.confirmRestaurant(turn, request);
     if (request.restaurant_id) return this.orderFrom(turn, request.restaurant_id, request);
+    if (request.all_of) return this.orderSeveral(turn, request);
 
     const { conversation } = turn;
     const [only, ...rest] = conversation.options.filter(
@@ -494,6 +745,10 @@ export class Planner {
 
   async orderFrom(turn: Turn, restaurantId: string, request: OrderRequest): Promise<Reply> {
     const { language } = turn;
+    const { is_open, city } = this.services.catalogue.restaurant(restaurantId);
+    if (request.all_of && is_open && city === turn.user.city) {
+      return this.orderSeveral(turn, { ...request, restaurant_id: restaurantId });
+    }
     const {
       query,
       max_price,
@@ -565,6 +820,15 @@ export class Planner {
     return this.offer(turn, found.dishes.length ? found.dishes : (found.closest?.dishes ?? []), quantity, lead, kind);
   }
 
+  private caution(language: Language, unverifiable: string[] = []): string {
+    if (unverifiable.length === 0) return '';
+    return say(
+      language,
+      `Menus don't list ${joinWords(unverifiable, 'or')}, so please check that with the restaurant.`,
+      `${joinWords(unverifiable, 'ya')} ki jaankari menu mein nahi hoti, restaurant se pooch lena.`,
+    );
+  }
+
   async addAndPreview(
     turn: Turn,
     option: DishOption,
@@ -598,13 +862,6 @@ export class Planner {
     }
     if (!added.ok) return { kind: added.code.endsWith('_VIOLATION') ? 'refusal' : 'info', text: added.message };
 
-    const cautions = extra.unverifiable?.length
-      ? say(
-          language,
-          `Menus don't list ${joinWords(extra.unverifiable, 'or')}, so please check that with the restaurant. `,
-          `${joinWords(extra.unverifiable, 'ya')} ki jaankari menu mein nahi hoti, restaurant se pooch lena. `,
-        )
-      : '';
     const isSecondDish = added.data.cart.items.length > 1;
     const lead = say(
       language,
@@ -613,7 +870,7 @@ export class Planner {
     );
     const reply = await this.preview(
       turn,
-      [lead, extra.note, cautions.trim()].filter(Boolean).join(' '),
+      [lead, extra.note, this.caution(language, extra.unverifiable)].filter(Boolean).join(' '),
       option.dish_id,
     );
     return extra.alternatives?.length
@@ -627,7 +884,8 @@ export class Planner {
     const preview = await turn.tools.call('preview_order', {});
     if (!preview.ok) return { kind: preview.code.endsWith('_VIOLATION') ? 'refusal' : 'info', text: preview.message };
 
-    const { cart, confirmation_id, high_value_warning } = preview.data;
+    const { cart, confirmation_id, high_value_warning, warnings } = preview.data;
+    const farAway = farAwayWarning(warnings);
     const overBudget =
       cart.over_budget && !high_value_warning
         ? say(
@@ -646,7 +904,7 @@ export class Planner {
     return {
       kind: 'preview',
       text:
-        `${lead} ` +
+        `${lead} ${farAway && `${farAway} `}` +
         say(
           language,
           `The total is ${rupees(cart.total)} with delivery and tax, arriving in about ${cart.eta_minutes} min.${overBudget}${highValue} Shall I place it?`,
@@ -656,7 +914,6 @@ export class Planner {
         kind: 'place',
         confirmation_id,
         total: cart.total,
-        high_value: high_value_warning,
         asked_twice: false,
       },
       ...(focusDishId === undefined ? {} : { focus_dish_id: focusDishId }),
@@ -796,7 +1053,9 @@ export class Planner {
     });
     if (!menu.ok) return { kind: 'info', text: menu.message };
 
-    const candidates = menu.data.dishes.filter((dish) => dish.id !== line.dish_id);
+    const candidates = menu.data.dishes.filter(
+      ({ id, name }) => id !== line.dish_id && !act.request.exclude_terms.some((term) => words(name).includes(term)),
+    );
     // "Something less spicy" than a paneer dish should still be paneer when the menu has one.
     const kept = terms.length ? [] : words(line.name).filter((word) => act.target.includes(word));
     const [replacement] = [...candidates].sort(
@@ -870,7 +1129,19 @@ export class Planner {
     if (!tracked.ok) return { kind: 'info', text: tracked.message };
     const { restaurant_name, status_history } = tracked.data;
     const { note } = status_history.at(-1)!;
-    return { kind: 'info', text: `${restaurant_name}: ${note}.` };
+    const text = `${restaurant_name}: ${note}.`;
+    if (tracked.data.status !== 'OUT_FOR_DELIVERY') return { kind: 'info', text };
+    const handover = await turn.tools.call('get_delivery_code', { order_id: id });
+    if (!handover.ok) return { kind: 'info', text };
+    const { code } = handover.data;
+    return {
+      kind: 'info',
+      text: say(
+        language,
+        `${text} Your delivery code is ${code}. Tell the rider only once you have the food.`,
+        `${text} Aapka delivery code ${code} hai. Khana haath mein aane ke baad hi rider ko batana.`,
+      ),
+    };
   }
 
   private async cancelOrder(turn: Turn): Promise<Reply> {
@@ -879,6 +1150,10 @@ export class Planner {
     if (!history.ok) return { kind: 'info', text: history.message };
     const active = this.activeOrders(history.data.orders);
     const named = /ord_[a-z0-9]+/i.exec(message)?.[0];
+    // "No wait, cancel that" while a preview is open means the preview, unless a placed order is meant.
+    const { pending } = turn.conversation;
+    const meansPlaced = active.length > 0 && /\border\b/i.test(message);
+    if (!named && !meansPlaced && pending && pending.kind !== 'details') return this.declined(turn);
     if (!named && active.length === 0) {
       return {
         kind: 'info',
@@ -908,11 +1183,30 @@ export class Planner {
     };
   }
 
-  private async usual(turn: Turn, at?: string): Promise<Reply> {
+  private async repeat(turn: Turn, order: Order): Promise<Reply> {
+    const menu = await turn.tools.call('get_menu', { restaurant_id: order.restaurant_id, include_unsafe: true });
+    if (!menu.ok) return { kind: 'info', text: menu.message };
+    const items = order.items.flatMap(({ dish_id, quantity }) => {
+      const dish = menu.data.dishes.find(({ id }) => id === dish_id);
+      return dish ? [{ option: toOption(dish), quantity }] : [];
+    });
+    if (items.length > 0) return this.addSeveral(turn, items);
+    return {
+      kind: 'info',
+      text: say(turn.language, 'Those dishes are no longer on the menu.', 'Woh dishes ab menu mein nahi hain.'),
+    };
+  }
+
+  private async usual(turn: Turn, at: string | undefined, repeat: boolean): Promise<Reply> {
     const { language } = turn;
     const history = await turn.tools.call('order_history', {});
     if (!history.ok) return { kind: 'info', text: history.message };
     const wanted = at ? words(at) : [];
+    const last = history.data.orders.find(
+      ({ status, restaurant_name }) =>
+        status !== 'CANCELLED' && (wanted.length === 0 || wanted.some((word) => words(restaurant_name).includes(word))),
+    );
+    if (repeat && last) return this.repeat(turn, last);
     const matches = history.data.favourites.filter(
       ({ restaurant_name }) => wanted.length === 0 || wanted.some((word) => words(restaurant_name).includes(word)),
     );

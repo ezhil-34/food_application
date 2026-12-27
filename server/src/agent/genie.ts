@@ -15,7 +15,7 @@ import {
 } from './conversation.js';
 import { costOf, type LlmUsage } from './llm.js';
 import { LlmAgent } from './llmAgent.js';
-import { Planner, type Reply, type Turn } from './planner.js';
+import { farAwayWarning, Planner, type Reply, type Turn } from './planner.js';
 import { Toolbox, type Emit } from './toolbox.js';
 import { Understander } from './understand.js';
 
@@ -117,15 +117,16 @@ export class Genie {
     const { preview } = turn.tools;
     if (!preview) return reply;
     const [line] = preview.cart.items.slice(-1);
+    const farAway = farAwayWarning(preview.warnings);
     return {
       ...reply,
+      ...(farAway && !/\bkm\b/.test(reply.text) ? { text: `${reply.text} ${farAway}` } : {}),
       kind: 'preview',
       focus_dish_id: line?.dish_id ?? null,
       pending: {
         kind: 'place',
         confirmation_id: preview.confirmation_id,
         total: preview.cart.total,
-        high_value: preview.high_value_warning,
         asked_twice: false,
       },
     };
@@ -157,23 +158,13 @@ export class Genie {
       };
     }
 
-    if (consent === 'no') {
-      const kept = pending.kind === 'place';
-      return {
-        kind: 'info',
-        text: hindi
-          ? kept
-            ? 'Order nahi kiya. Cart waise hi rakha hai.'
-            : 'Theek hai, rehne dete hain. Aur kya dekhoon?'
-          : kept
-            ? "I haven't ordered. Your cart is still here if you want to change it."
-            : 'Okay, leaving that. What else should I look for?',
-      };
-    }
+    if (consent === 'no') return this.planner.declined(turn);
 
     switch (pending.kind) {
       case 'add_dish':
         return this.planner.addAndPreview(turn, pending.option, pending.quantity, { replaceCart: pending.replace });
+      case 'add_several':
+        return this.planner.addSeveral(turn, pending.items, { replaceCart: pending.replace });
       case 'restaurant':
         return this.planner.orderFrom(turn, pending.restaurant_id, pending.request);
       case 'place':
@@ -183,7 +174,12 @@ export class Genie {
 
   private async place(turn: Turn, pending: Extract<Pending, { kind: 'place' }>): Promise<Reply> {
     const hindi = turn.language === 'hinglish';
-    if (pending.high_value && !pending.asked_twice) {
+    const placed = await turn.tools.call('place_order', {
+      confirmation_id: pending.confirmation_id,
+      confirm_high_value: pending.asked_twice,
+    });
+    // The ordering code decides what counts as a large order, and refuses it the first time.
+    if (!placed.ok && placed.code === 'HIGH_VALUE_CONFIRMATION_REQUIRED') {
       const total = rupees(pending.total);
       return {
         kind: 'question',
@@ -193,11 +189,6 @@ export class Genie {
         pending: { ...pending, asked_twice: true },
       };
     }
-
-    const placed = await turn.tools.call('place_order', {
-      confirmation_id: pending.confirmation_id,
-      confirm_high_value: pending.high_value && pending.asked_twice,
-    });
     if (placed.ok) {
       const { restaurant_name, eta_minutes, total } = placed.data;
       return {

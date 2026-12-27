@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { canonicalAllergenList, dishAllergens } from '../lib/allergens.js';
+import { ALLERGEN_TERMS, canonicalAllergenList, dishAllergens, isAllergenName } from '../lib/allergens.js';
 import { AppError, notFound } from '../lib/errors.js';
 import { distanceKm, etaMinutes } from '../lib/geo.js';
 import { checkDish, explainBlocked } from '../lib/guardrails.js';
 import { billFor } from '../lib/pricing.js';
+import { CITY_ALIASES } from '../lib/reference.js';
 import { readableId, sha256 } from '../lib/secrets.js';
 import { screenDescription } from '../lib/untrusted.js';
 import type { Store } from '../store/index.js';
@@ -58,14 +59,6 @@ export interface SearchFilters extends DishFilters {
   dishes_per_restaurant?: number;
 }
 
-const CITY_ALIASES: Record<string, string> = {
-  bangalore: 'bengaluru',
-  bombay: 'mumbai',
-  madras: 'chennai',
-  poona: 'pune',
-  'new delhi': 'delhi',
-};
-
 const MAX_BLOCKED_REASONS = 3;
 const MAX_CLOSEST = 3;
 
@@ -93,6 +86,42 @@ function partsOf(needles: string[]): string[] {
     for (let from = needles.length - size; from >= 0; from--) parts.push(needles.slice(from, from + size).join(' '));
   }
   return parts;
+}
+
+const AVOIDED = ALLERGEN_TERMS.filter(isAllergenName).join('|');
+const FREE_OF = new RegExp(String.raw`\b(${AVOIDED})(?:s|es)?[ -]free\b|\b(?:no|without) (${AVOIDED})(?:s|es)?\b`, 'g');
+
+/** Assistants search for "jain food" or "gluten free pasta". Those words are rules, not dish names, so they become filters. */
+export function withRulesFrom<F extends DishFilters & { query?: string; cuisine?: string }>(filters: F): F {
+  const avoided: string[] = [];
+  let jain = false;
+  let vegetarian = false;
+  const strip = (text: string) => {
+    const rest = text
+      .toLowerCase()
+      .replace(FREE_OF, (_, before?: string, after?: string) => {
+        avoided.push((before ?? after)!);
+        return ' ';
+      })
+      .replace(/\bjain\b/g, () => ((jain = true), ' '))
+      .replace(/\bvegetarian\b/g, () => ((vegetarian = true), ' '));
+    if (rest === text.toLowerCase()) return text;
+    const topic = rest.replace(/\b(?:and|foods?|dish(?:es)?|meals?|options?)\b|[,&]/g, ' ').trim();
+    if (!/^(?:pure +)?veg$/.test(topic)) return topic || undefined;
+    vegetarian = true;
+    return undefined;
+  };
+  const query = filters.query && strip(filters.query);
+  const cuisine = filters.cuisine && strip(filters.cuisine);
+  if (!jain && !vegetarian && avoided.length === 0) return filters;
+  return {
+    ...filters,
+    query,
+    cuisine,
+    ...(jain ? { jain_only: true } : {}),
+    ...(vegetarian ? { veg_only: true } : {}),
+    exclude_allergens: [...(filters.exclude_allergens ?? []), ...avoided],
+  };
 }
 
 const containsAll = (haystack: string, needles: string[]) => needles.every((needle) => wordSet(haystack).has(needle));
@@ -165,6 +194,11 @@ export class Catalogue {
     return new Set([...this.dishes.values()].flatMap((dish) => words(dish.name.replace(/\([^)]*\)/g, ''))));
   }
 
+  /** True when one dish somewhere has all of these words in its name. */
+  namesADish(terms: string[]): boolean {
+    return terms.length > 0 && [...this.dishes.values()].some((dish) => containsAll(dish.name, terms));
+  }
+
   listRestaurants(): Restaurant[] {
     return [...this.restaurants.values()];
   }
@@ -172,7 +206,7 @@ export class Catalogue {
   /** Resolves user-typed names ("bangalore", "MUMBAI") to a served city. */
   resolveCity(name: string): string | null {
     const wanted = name.trim().toLowerCase();
-    const canonical = CITY_ALIASES[wanted] ?? wanted;
+    const canonical = CITY_ALIASES[wanted]?.toLowerCase() ?? wanted;
     return this.cities.find((city) => city.toLowerCase() === canonical) ?? null;
   }
 
@@ -277,7 +311,8 @@ export class Catalogue {
       : eater;
   }
 
-  search(diner: Eater, filters: SearchFilters = {}): SearchResult {
+  search(diner: Eater, asked: SearchFilters = {}): SearchResult {
+    const filters = withRulesFrom(asked);
     const eater = Catalogue.avoiding(diner, filters.exclude_allergens);
     const city = this.requireCity(filters.city ?? eater.city);
     const { hits, blocked } = this.match(eater, { ...filters, city });
@@ -299,7 +334,7 @@ export class Catalogue {
     const needles = words(filters.query ?? '');
     const sortBy = filters.sort_by ?? 'rating';
     // "biryani" means the dish, even at a place called Biryani Hub that only sells seafood.
-    const namesADish = needles.length > 0 && [...this.dishes.values()].some((dish) => containsAll(dish.name, needles));
+    const namesADish = this.namesADish(needles);
     const unsafe: DishView[] = [];
 
     const hits: SearchHit[] = [];
@@ -376,8 +411,9 @@ export class Catalogue {
   menu(
     diner: Eater,
     restaurantId: string,
-    filters: DishFilters & { query?: string; include_unsafe?: boolean } = {},
+    asked: DishFilters & { query?: string; include_unsafe?: boolean } = {},
   ): MenuResult {
+    const filters = withRulesFrom(asked);
     const eater = Catalogue.avoiding(diner, filters.exclude_allergens);
     const restaurant = this.restaurant(restaurantId);
     const needles = words(filters.query ?? '');

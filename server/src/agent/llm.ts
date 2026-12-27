@@ -51,8 +51,20 @@ async function* serverEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<C
   }
 }
 
+let nextTurn = 0;
+
+/** Waits for this call's place in line, so a rate limit slows Genie down instead of failing it. */
+async function waitInLine(): Promise<void> {
+  if (config.LLM_MAX_PER_MINUTE === 0) return;
+  const now = Date.now();
+  const start = Math.max(now, nextTurn);
+  nextTurn = start + 60_000 / config.LLM_MAX_PER_MINUTE;
+  if (start > now) await new Promise((resolve) => setTimeout(resolve, start - now));
+}
+
 async function request(messages: LlmMessage[], tools: LlmTool[]): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
+    await waitInLine();
     const response = await fetch(`${config.LLM_BASE_URL!.replace(/\/$/, '')}/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.LLM_API_KEY}` },

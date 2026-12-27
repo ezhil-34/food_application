@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { DIETS, type Diet } from '../types.js';
+import { config } from '../config.js';
+import { DIETS, ROLES, type Diet } from '../types.js';
 
 const DIET_ALIASES: Record<string, Diet> = {
   vegetarian: 'veg',
@@ -51,7 +52,28 @@ export const signUp = z.object({
   partner: z.object({ restaurant_id: z.string().max(20), invite_code: z.string().max(80) }).optional(),
 });
 
-export const signIn = z.object({ email: z.email().max(200), password: z.string().min(1).max(200) });
+export const signIn = z.object({
+  email: z.email().max(200),
+  password: z.string().min(1).max(200),
+  role: z.enum(ROLES).optional(),
+});
+
+/** A demo diner says what they can't eat, like everyone else. */
+export const demo = z.object({
+  role: z.enum(ROLES).default('user'),
+  diet: profileFields.diet.optional(),
+  allergens: profileFields.allergens.optional(),
+});
+
+/** People type "123 456" or "123-456". */
+export const deliveryCode = z
+  .string()
+  .max(20)
+  .transform((value) => value.replace(/[\s-]/g, ''))
+  .refine(
+    (value) => new RegExp(`^\\d{${config.DELIVERY_CODE_LENGTH}}$`).test(value),
+    `The code has ${config.DELIVERY_CODE_LENGTH} digits.`,
+  );
 
 export const id = z.string().trim().min(1).max(80);
 export const messageText = z.string().trim().min(1).max(1000);

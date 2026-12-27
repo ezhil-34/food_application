@@ -1,0 +1,61 @@
+{
+  "hot_from_c": 31,
+  "cool_up_to_c": 21,
+  "dishes": 4,
+  "restaurants_per_cuisine": 2,
+  "weather": {
+    "rainy": {
+      "cuisines": ["Street Food", "Chinese"],
+      "spice": {
+        "min_spice": 3
+      },
+      "reason": "Something hot and spicy for a wet day."
+    },
+    "hot": {
+      "cuisines": ["Healthy", "Desserts"],
+      "spice": {
+        "max_spice": 1
+      },
+      "reason": "Light, mild picks for the heat."
+    },
+    "cool": {
+      "cuisines": ["North Indian", "Biryani"],
+      "spice": {
+        "min_spice": 2
+      },
+      "reason": "Rich, warming food for a cool day."
+    }
+  },
+  "time": {
+    "breakfast": {
+      "from_hour": 5,
+      "cuisines": ["South Indian", "Healthy"],
+      "spice": {},
+      "reason": "A quick start to the day."
+    },
+    "lunch": {
+      "from_hour": 11,
+      "cuisines": ["North Indian", "Biryani"],
+      "spice": {},
+      "reason": "Filling enough for the afternoon."
+    },
+    "snacks": {
+      "from_hour": 16,
+      "cuisines": ["Street Food", "Desserts"],
+      "spice": {},
+      "reason": "Chai-time bites."
+    },
+    "dinner": {
+      "from_hour": 19,
+      "cuisines": ["North Indian", "Biryani"],
+      "spice": {},
+      "reason": "Well-rated dinners near you."
+    },
+    "late night": {
+      "from_hour": 23,
+      "cuisines": ["Biryani", "Chinese"],
+      "spice": {},
+      "reason": "Still open, still good."
+    }
+  }
+}

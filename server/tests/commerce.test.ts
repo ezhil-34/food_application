@@ -44,6 +44,31 @@ describe('search', () => {
     }
   });
 
+  it('reads diets and allergies in a search as rules, not dish names', async () => {
+    const user = await makeUser(services, { diet: 'nonveg', city: 'Delhi' });
+    const cases: Array<[object, (d: ReturnType<typeof allDishes>[number]) => boolean]> = [
+      [{ query: 'jain food' }, (d) => d.jain_friendly && d.veg_type === 'veg'],
+      [{ cuisine: 'Jain' }, (d) => d.jain_friendly && d.veg_type === 'veg'],
+      [{ query: 'Jain, gluten free' }, (d) => d.jain_friendly && !d.allergens.includes('gluten')],
+      [{ query: 'dairy-free vegetarian meal' }, (d) => d.veg_type === 'veg' && !d.allergens.includes('dairy')],
+      [{ query: 'gluten free veg food' }, (d) => d.veg_type === 'veg' && !d.allergens.includes('gluten')],
+      [{ query: 'jain rice' }, (d) => d.jain_friendly && /rice/i.test(d.name)],
+      [{ query: 'noodles without soy' }, (d) => !d.allergens.includes('soy')],
+    ];
+    for (const [filters, holds] of cases) {
+      const { restaurants, closest } = services.catalogue.search(user, filters);
+      const found = [...restaurants.flatMap((r) => r.top_dishes), ...(closest?.dishes ?? [])];
+      assert.ok(found.length > 0, `no results for ${JSON.stringify(filters)}`);
+      assert.ok(found.every(holds), JSON.stringify(filters));
+    }
+    // No kitchen makes a Jain biryani, so what is offered instead must still be Jain.
+    const biryani = services.catalogue.search(user, { query: 'jain biryani' });
+    assert.equal(biryani.restaurants.length, 0);
+    assert.ok(biryani.closest!.dishes.every((d) => d.jain_friendly));
+    assert.ok(services.catalogue.search(user, { query: 'jain food' }).restaurants.length > 0);
+    assert.ok(services.catalogue.menu(user, 'R003', { query: 'gluten free' }).dishes.length > 0);
+  });
+
   it('filters restaurants by city, cuisine, rating and opening', async () => {
     const user = await makeUser(services);
     const { restaurants } = services.catalogue.search(user, {
@@ -204,6 +229,13 @@ describe('placing orders', () => {
     );
     assert.equal((await services.orders.place(user, preview.confirmation_id, true)).status, 'PLACED');
     assert.equal((await previewed(5)).preview.high_value_warning, false);
+  });
+
+  it('refuses a large order the first time even if the caller claims it asked twice', async () => {
+    const { user, preview } = await previewed(10);
+    const place = () => services.orders.place(user, preview.confirmation_id, true);
+    await assert.rejects(place(), failsWith('HIGH_VALUE_CONFIRMATION_REQUIRED'));
+    assert.equal((await place()).status, 'PLACED');
   });
 
   it('warns when the restaurant is in another city', async () => {

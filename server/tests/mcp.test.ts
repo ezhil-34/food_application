@@ -10,6 +10,7 @@ const CONTRACT = [
   'preview_order',
   'place_order',
   'track_order',
+  'get_delivery_code',
   'cancel_order',
 ];
 

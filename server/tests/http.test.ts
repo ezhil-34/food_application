@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { partnerInviteCode } from '../src/services/accounts.js';
 import { startServer } from './helpers.js';
 
 let app: Awaited<ReturnType<typeof startServer>>;
@@ -20,8 +19,9 @@ const signUp = async (extra: object = {}) => {
   });
   return { ...login, status, json, cookie: status === 200 ? cookieOf(headers) : '' };
 };
-const partnerOf = (restaurantId: string) =>
-  signUp({ partner: { restaurant_id: restaurantId, invite_code: partnerInviteCode(restaurantId) } });
+const invite = async (restaurantId: string) => (await app.services.invites.create(restaurantId)).code;
+const partnerOf = async (restaurantId: string) =>
+  signUp({ partner: { restaurant_id: restaurantId, invite_code: await invite(restaurantId) } });
 const as = (cookie: string) => ({ headers: { Cookie: cookie } });
 
 describe('POST /api/eval/token', () => {
@@ -63,6 +63,46 @@ describe('sessions', () => {
     assert.equal((await app.call('GET', '/api/auth/me', as(cookie))).status, 200);
     assert.equal((await app.call('POST', '/api/auth/logout', as(cookie))).status, 204);
     assert.equal((await app.call('GET', '/api/auth/me', as(cookie))).status, 401);
+  });
+
+  it('keeps the customer and restaurant sign-ins apart', async () => {
+    const [diner, partner] = [await signUp(), await partnerOf('R003')];
+    const enter = (who: { email: string; password: string }, role: string, password = who.password) =>
+      app.call('POST', '/api/auth/login', { body: { email: who.email, password, role } });
+    assert.equal((await enter(diner, 'user')).status, 200);
+    assert.equal((await enter(partner, 'partner')).json.user.restaurant_id, 'R003');
+    for (const [who, door] of [
+      [diner, 'partner'],
+      [partner, 'user'],
+    ] as const) {
+      const refused = await enter(who, door);
+      assert.equal(refused.json.code, 'WRONG_SIGN_IN');
+      assert.equal(refused.headers.get('set-cookie'), null);
+      // Without the password, nobody learns which kind of account an email has.
+      assert.equal((await enter(who, door, 'not it at all')).json.code, 'INVALID_CREDENTIALS');
+    }
+  });
+
+  it('knows whether a person has answered the allergy question', async () => {
+    const confirmed = async (cookie: string) =>
+      (await app.call('GET', '/api/auth/me', as(cookie))).json.user.allergens_confirmed;
+    assert.equal((await signUp({ allergens: ['Milk'] })).json.user.allergens_confirmed, true);
+    assert.equal((await signUp({ allergens: [] })).json.user.allergens_confirmed, true);
+
+    const { cookie } = await signUp();
+    assert.equal(await confirmed(cookie), false);
+    await app.call('PATCH', '/api/auth/profile', { ...as(cookie), body: { budget: 300 } });
+    assert.equal(await confirmed(cookie), false);
+    await app.call('PATCH', '/api/auth/profile', { ...as(cookie), body: { allergens: [] } });
+    assert.equal(await confirmed(cookie), true);
+  });
+
+  it('gives a demo diner the allergies they chose and nothing else', async () => {
+    const start = async (body: object) => (await app.call('POST', '/api/auth/demo', { body })).json.user;
+    assert.deepEqual((await start({ diet: 'jain', allergens: ['soya'] })).allergens, ['soy']);
+    const silent = await start({});
+    assert.deepEqual(silent.allergens, []);
+    assert.equal(silent.allergens_confirmed, false);
   });
 
   it('gives the same answer for a wrong password and an unknown email', async () => {
@@ -168,10 +208,7 @@ describe('one diner cannot reach another', () => {
 describe('restaurant partners', () => {
   it('need an invite code for that exact restaurant', async () => {
     assert.equal((await signUp({ partner: { restaurant_id: 'R002', invite_code: 'guess' } })).status, 403);
-    assert.equal(
-      (await signUp({ partner: { restaurant_id: 'R002', invite_code: partnerInviteCode('R001') } })).status,
-      403,
-    );
+    assert.equal((await signUp({ partner: { restaurant_id: 'R002', invite_code: await invite('R001') } })).status, 403);
     assert.equal((await signUp({ role: 'partner', restaurant_id: 'R002' })).json.user.role, 'user');
     assert.equal((await partnerOf('R002')).json.user.restaurant_id, 'R002');
   });
@@ -225,6 +262,49 @@ describe('restaurant partners', () => {
       (await app.call('PATCH', '/api/partner/restaurant', { ...as(cookie), body: { is_open: false } })).status,
       403,
     );
+  });
+});
+
+describe('messages between a diner and a restaurant', () => {
+  it('reach the other side, count as unread until opened, and stay private', async () => {
+    const [owner, rival] = [await partnerOf('R005'), await partnerOf('R006')];
+    const [diner, stranger] = [await signUp(), await signUp()];
+    const dinerId = diner.json.user.id;
+    const inbox = async (who: { cookie: string }, path: string) =>
+      (await app.call('GET', path, as(who.cookie))).json.threads;
+    const post = (who: { cookie: string }, path: string, body: object = {}) =>
+      app.call('POST', path, { ...as(who.cookie), body });
+
+    await post(diner, '/api/kitchen/R005/messages', { text: 'Is the curry made with cashew?' });
+    await post(diner, '/api/kitchen/R005/messages', { text: 'I am allergic.' });
+    const [asked] = await inbox(owner, '/api/partner/threads');
+    assert.equal(asked.unread, 2);
+    assert.equal(asked.last_message, 'I am allergic.');
+    assert.equal((await inbox(diner, '/api/kitchen/threads'))[0].unread, 0, 'your own messages are never unread');
+
+    assert.equal((await post(owner, `/api/partner/customers/${dinerId}/read`)).status, 204);
+    assert.equal((await inbox(owner, '/api/partner/threads'))[0].unread, 0);
+
+    await post(owner, `/api/partner/customers/${dinerId}/messages`, { text: 'Yes, please pick another dish.' });
+    const [answered] = await inbox(diner, '/api/kitchen/threads');
+    assert.equal(answered.unread, 1);
+    assert.equal(answered.restaurant_id, 'R005');
+    await post(diner, '/api/kitchen/R005/read');
+    assert.equal((await inbox(diner, '/api/kitchen/threads'))[0].unread, 0);
+
+    assert.deepEqual(await inbox(stranger, '/api/kitchen/threads'), []);
+    assert.deepEqual(await inbox(rival, '/api/partner/threads'), []);
+    assert.equal((await post(rival, `/api/partner/customers/${dinerId}/read`)).status, 404);
+    assert.equal((await post(diner, '/api/kitchen/R999/read')).status, 404);
+    assert.equal((await app.call('GET', '/api/partner/threads', as(diner.cookie))).status, 403);
+  });
+
+  it('link the two demo accounts through the demo diner’s past order', async () => {
+    const [diner, kitchen] = await Promise.all(
+      ['user', 'partner'].map((role) => app.call('POST', '/api/auth/demo', { body: { role, allergens: [] } })),
+    );
+    const { orders } = (await app.call('GET', '/api/orders', as(cookieOf(diner!.headers)))).json;
+    assert.equal(orders[0].restaurant_id, kitchen!.json.user.restaurant_id);
   });
 });
 

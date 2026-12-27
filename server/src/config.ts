@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { DIETS } from './types.js';
 
 export const SERVER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ROOT_DIR = path.resolve(SERVER_DIR, '..');
@@ -30,6 +31,14 @@ const optional = z
   .optional()
   .transform((value) => value?.trim() || undefined);
 
+const isTimeZone = (name: string) => {
+  try {
+    return Boolean(new Intl.DateTimeFormat('en', { timeZone: name }));
+  } catch {
+    return false;
+  }
+};
+
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 
@@ -44,6 +53,8 @@ export const schema = z.object({
   DATA_STORE: z.enum(['auto', 'sqlite', 'firestore']).default('auto'),
   SQLITE_PATH: z.string().default(path.join(SERVER_DIR, 'data', 'twiggy-local.db')),
   DATASET_DIR: z.string().default(path.join(ROOT_DIR, 'twiggy_genie_v1')),
+  /** Allergens, city nicknames and landing page examples. */
+  REFERENCE_DIR: z.string().default(path.join(SERVER_DIR, 'reference')),
   FIREBASE_PROJECT_ID: optional,
   FIREBASE_CLIENT_EMAIL: optional,
   FIREBASE_PRIVATE_KEY: optional,
@@ -55,6 +66,8 @@ export const schema = z.object({
   TAX_RATE: z.coerce.number().min(0).max(1).default(0.05),
   HIGH_VALUE_THRESHOLD: z.coerce.number().positive().default(2000),
   DEFAULT_BUDGET: z.coerce.number().positive().default(500),
+  /** Used when an API caller names no diet. The web app always asks. */
+  DEFAULT_DIET: z.enum(DIETS).default('veg'),
   MAX_ITEM_QUANTITY: z.coerce.number().int().positive().default(50),
   CONFIRMATION_TTL_MS: z.coerce
     .number()
@@ -69,6 +82,16 @@ export const schema = z.object({
   /** Off by default: the preview warns about a far-away restaurant instead of refusing it. */
   ENFORCE_DELIVERY_RADIUS: flag(false),
 
+  /** The code a customer gives the rider. Wrong tries are counted per delivery. */
+  DELIVERY_CODE_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
+  DELIVERY_CODE_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
+  DELIVERY_CODE_LOCK_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(15 * MINUTE),
+  MAX_GROUP_PARTICIPANTS: z.coerce.number().int().positive().default(20),
+
   ORDER_STAGE_INTERVAL_MS: z.coerce.number().int().positive().default(20_000),
 
   SESSION_TTL_MS: z.coerce
@@ -82,7 +105,14 @@ export const schema = z.object({
     .positive()
     .default(7 * DAY),
 
-  /** Signs per-restaurant partner invite codes. Partner sign-up is off without it. */
+  /** Opens the admin page, where invite codes are made. The page is off without it. */
+  ADMIN_KEY: optional.refine((value) => !value || /^\S{24,}$/.test(value), 'Use at least 24 characters, no spaces.'),
+  INVITE_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(7 * DAY),
+  /** Keeps old permanent invite codes working. New installs should leave it empty. */
   PARTNER_INVITE_SECRET: optional,
   DEMO_ENABLED: flag(true),
   DEMO_PARTNER_RESTAURANT_ID: optional,
@@ -91,11 +121,31 @@ export const schema = z.object({
   LLM_BASE_URL: optional,
   LLM_API_KEY: optional,
   LLM_MODEL: optional,
+  /** Spaces out model calls to stay inside a provider's limit. 0 means no limit. */
+  LLM_MAX_PER_MINUTE: z.coerce.number().int().min(0).default(0),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   LLM_INPUT_PRICE_PER_M: z.coerce.number().min(0).default(0),
   LLM_OUTPUT_PRICE_PER_M: z.coerce.number().min(0).default(0),
 
+  /** Weather for suggestions. Any service with Open-Meteo's response format. */
+  WEATHER_URL: z.url().default('https://api.open-meteo.com/v1/forecast'),
+  WEATHER_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(10 * MINUTE),
+  WEATHER_TIMEOUT_MS: z.coerce.number().int().positive().default(2500),
+  /** Decides whether it is breakfast or dinner time. */
+  TIME_ZONE: z.string().default('Asia/Kolkata').refine(isTimeZone, 'Use a name such as Asia/Kolkata.'),
+
   RATE_LIMIT_ENABLED: flag(true),
+  /** Requests per minute, except sign-ins and admin keys, which are tries per ten minutes. */
+  RATE_LIMIT_API: z.coerce.number().int().positive().default(600),
+  RATE_LIMIT_ACCOUNTS: z.coerce.number().int().positive().default(120),
+  RATE_LIMIT_CHAT: z.coerce.number().int().positive().default(30),
+  RATE_LIMIT_MCP: z.coerce.number().int().positive().default(300),
+  RATE_LIMIT_SIGN_IN: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_ADMIN: z.coerce.number().int().positive().default(10),
 });
 
 const parsed = schema.safeParse(process.env);

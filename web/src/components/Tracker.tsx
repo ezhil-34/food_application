@@ -1,4 +1,5 @@
 import { STAGES, STATUS_LABELS, timeOf } from '../lib/format';
+import { DeliveryCode } from './DeliveryCode';
 import type { Order } from '../lib/types';
 
 const Scooter = () => (
@@ -32,7 +33,7 @@ export function Tracker({ order }: { order: Order }) {
   if (order.status === 'CANCELLED') {
     return (
       <p>
-        <span className="stamp mr-3 text-ink-2">CANCELLED</span> {timeOf(latest.timestamp)}
+        <span className="stamp mr-3 text-ink-2">CANCELLED</span> {latest.note}, {timeOf(latest.timestamp)}
       </p>
     );
   }
@@ -74,6 +75,7 @@ export function Tracker({ order }: { order: Order }) {
           </li>
         ))}
       </ol>
+      {order.status === 'OUT_FOR_DELIVERY' && <DeliveryCode order={order} />}
     </div>
   );
 }

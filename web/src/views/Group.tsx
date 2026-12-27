@@ -20,7 +20,7 @@ export function useGroup(id: string | null) {
     setGroup(null);
     if (!id) return;
     void load.run(id);
-    return listen(`/groups/${id}/events`, { group: setGroup });
+    return listen(`/groups/${id}/events`, { group: setGroup }, () => void load.run(id));
   }, [id, load.run]);
   return { group, setGroup, menu, error: load.error };
 }

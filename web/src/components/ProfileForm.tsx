@@ -1,9 +1,9 @@
 import { LocateFixed } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { ProfileInput } from '../lib/api';
-import { DIET_LABELS } from '../lib/format';
 import { useAction } from '../lib/hooks';
-import type { Diet, Meta, User } from '../lib/types';
+import type { Meta, User } from '../lib/types';
+import { useFoodRules } from './FoodRules';
 import { Field, Problem } from './ui';
 
 const locate = () =>
@@ -21,10 +21,7 @@ interface Props {
 
 /** Everything the guardrails need to know about a person. */
 export function ProfileForm({ meta, user, submitLabel, onSubmit, children }: Props) {
-  const known = new Set(meta.allergens.map(({ id }) => id));
-  const [diet, setDiet] = useState<Diet>(user?.diet ?? 'veg');
-  const [allergens, setAllergens] = useState<string[]>(user?.allergens.filter((id) => known.has(id)) ?? []);
-  const [others, setOthers] = useState(user?.allergens.filter((id) => !known.has(id)).join(', ') ?? '');
+  const foodRules = useFoodRules(meta, user);
   const [location, setLocation] = useState<ProfileInput['location']>();
   const find = useAction(async () => {
     const { coords } = await locate().catch(() => {
@@ -39,14 +36,7 @@ export function ProfileForm({ meta, user, submitLabel, onSubmit, children }: Pro
       city: text('city'),
       ...(text('address') ? { address: text('address') } : {}),
       ...(location ? { location } : {}),
-      diet,
-      allergens: [
-        ...allergens,
-        ...others
-          .split(',')
-          .map((item) => item.trim())
-          .filter(Boolean),
-      ],
+      ...foodRules.read(),
       budget: Number(text('budget')),
     });
   });
@@ -63,49 +53,7 @@ export function ProfileForm({ meta, user, submitLabel, onSubmit, children }: Pro
         <input name="name" required maxLength={60} defaultValue={user?.name} autoComplete="name" className="field" />
       </Field>
       {children}
-      <fieldset>
-        <legend className="label mb-1.5">What do you eat?</legend>
-        <div className="flex flex-wrap gap-2">
-          {meta.diets.map((option) => (
-            <label key={option} className="chip cursor-pointer">
-              <input
-                type="radio"
-                name="diet"
-                className="sr-only"
-                checked={diet === option}
-                onChange={() => setDiet(option)}
-              />
-              {DIET_LABELS[option]}
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend className="label mb-1.5">Allergies</legend>
-        <div className="flex flex-wrap gap-2">
-          {meta.allergens.map(({ id, label }) => (
-            <label key={id} className="chip cursor-pointer capitalize">
-              <input
-                type="checkbox"
-                className="sr-only"
-                checked={allergens.includes(id)}
-                onChange={({ target }) =>
-                  setAllergens((current) => (target.checked ? [...current, id] : current.filter((item) => item !== id)))
-                }
-              />
-              {label}
-            </label>
-          ))}
-        </div>
-        <input
-          value={others}
-          onChange={(event) => setOthers(event.target.value)}
-          className="field mt-2.5"
-          placeholder="Anything else, separated by commas"
-          aria-label="Other allergies"
-          maxLength={200}
-        />
-      </fieldset>
+      {foodRules.fields}
       <div className="grid gap-5 sm:grid-cols-2">
         <Field label="City">
           <select name="city" defaultValue={user?.city} className="field">

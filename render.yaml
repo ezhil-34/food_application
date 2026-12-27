@@ -9,7 +9,8 @@ services:
     envVars:
       - key: TRUST_PROXY
         value: 1
-      - key: PARTNER_INVITE_SECRET
+      # Opens /admin, where restaurant invites are made. Read it in the Environment tab.
+      - key: ADMIN_KEY
         generateValue: true
       - key: FIREBASE_PROJECT_ID
         sync: false

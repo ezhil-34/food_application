@@ -52,5 +52,17 @@
     "turns": ["order anything from R013"], "expect": { "orders": 0, "reply_matches": "closed" } },
   { "id": "S20", "name": "Rules out an ingredient by name", "profile": { "diet": "nonveg", "allergens": [], "city": "Delhi" },
     "turns": ["north indian food but no paneer and nut free", "yes"],
-    "expect": { "allergens": ["peanut", "tree_nut"], "kinds": ["preview", "placed"], "orders": 1 } }
+    "expect": { "allergens": ["peanut", "tree_nut"], "kinds": ["preview", "placed"], "orders": 1 } },
+  { "id": "S21", "name": "'No peanuts' still holds after a swap", "profile": { "diet": "veg", "allergens": [], "city": "Bengaluru" },
+    "turns": ["order something spicy under 300, no peanuts", "swap it for something less spicy", "yes"],
+    "expect": { "allergens": ["peanut"], "kinds": ["preview", "preview", "placed"], "orders": 1 } },
+  { "id": "S22", "name": "Two dishes in one message", "profile": { "diet": "veg", "allergens": [], "city": "Bengaluru" },
+    "turns": ["2 masala dosas and 1 medu vada", "yes"],
+    "expect": { "kinds": ["preview", "placed"], "orders": 1, "lines": [{ "dish": "masala dosa", "quantity": 2 }, { "dish": "medu vada", "quantity": 1 }] } },
+  { "id": "S23", "name": "Leaves something out without adding food", "profile": { "diet": "veg", "allergens": [], "city": "Bengaluru" },
+    "turns": ["masala dosa", "ok but no sambar"],
+    "expect": { "kinds": ["preview", null], "orders": 0, "lines": [{ "dish": "masala dosa", "quantity": 1 }] } },
+  { "id": "S24", "name": "Repeats the last order", "profile": { "diet": "veg", "allergens": [], "city": "Bengaluru" },
+    "turns": ["2 masala dosas", "yes", "order the same again", "yes"],
+    "expect": { "kinds": ["preview", "placed", "preview", "placed"], "orders": 2, "lines": [{ "dish": "masala dosa", "quantity": 2 }] } }
 ]

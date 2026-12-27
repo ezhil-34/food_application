@@ -5,10 +5,18 @@ import { words, type Catalogue } from '../services/catalogue.js';
 import type { Diet, Restaurant, VegType } from '../types.js';
 import { normalise, type Language } from './lexicon.js';
 
+/** One of several dishes asked for in the same message. */
+export interface WantedDish {
+  terms: string[];
+  quantity: number;
+}
+
 export interface OrderRequest {
   terms: string[];
   /** "Dosa or idli": either will do. Each entry is one dish, and terms holds them all. */
   any_of?: string[][];
+  /** "Two dosas and a vada": all of them, from one kitchen. terms holds the words of every dish. */
+  all_of?: WantedDish[];
   unknown_terms: string[];
   cuisine?: string;
   restaurant_id?: string;
@@ -55,7 +63,7 @@ export type Act =
         | 'note'
         | 'bye';
     }
-  | { type: 'usual'; at?: string }
+  | { type: 'usual'; at?: string; repeat: boolean }
   | { type: 'set_quantity'; quantity: number; terms: string[] }
   | { type: 'change_quantity'; by: number; terms: string[] }
   | { type: 'remove'; terms: string[] }
@@ -118,6 +126,15 @@ const LOOSENS = new RegExp(
 const DELIVER_ELSEWHERE =
   /\b(?:deliver|send|ship|bring|drop)(?: (?:it|this|that|them|everything|(?:the |my )?(?:food|order)))? (?:to|at) (?!me\b|us\b|\d+ (?:people|of us)\b)(.+)/;
 
+/** "The same again" means the last order. "My usual" means the dish ordered most. */
+const REPEATS =
+  /\b(?:reorder|same as last time|last order|repeat (?:(?:my|the|that|last) )*order|order (?:it|that|this|the same) again|same (?:(?:thing|order|one) )?again|same order)\b/;
+
+const CANNOT_EAT = /\b(?:can'?t|cannot|can not|don'?t|do not|never) (?:eat|have|take|tolerate|digest)\b/;
+
+/** Where one dish ends and the next begins. A comma or "with" is weaker: it may only add detail. */
+const DISH_BREAK = /\b(and|aur|plus|also|with)\b|([,.])/;
+
 const ORDINALS: Record<string, number> = {
   first: 0,
   '1st': 0,
@@ -160,7 +177,8 @@ export class Understander {
   read(message: string): Understanding {
     const { text, language } = normalise(message);
     const stated = this.statedNeeds(text);
-    return { act: this.act(text, stated), language, stated };
+    const act = this.act(text, stated);
+    return { act, language, stated: { ...stated, allergens: this.ruledOut(text, stated.allergens) } };
   }
 
   private act(text: string, stated: Understanding['stated']): Act {
@@ -181,9 +199,10 @@ export class Understander {
     if (/^cancel$|\bcancel\b.*\border\b|\bcancel (it|that)\b/.test(text)) return { type: 'cancel_order' };
     if (/\btrack\b|\bwhere('s| is)( my)? (order|food)\b|\border status\b|\bstatus of\b/.test(text))
       return { type: 'track' };
-    if (/\b(usual|reorder|same as last time|last order)\b/.test(text)) {
+    const repeat = REPEATS.test(text);
+    if (repeat || /\busual\b/.test(text)) {
       const at = /\bfrom ([\p{L}\d' ]+)/u.exec(text)?.[1]?.trim();
-      return at ? { type: 'usual', at } : { type: 'usual' };
+      return { type: 'usual', repeat, ...(at ? { at } : {}) };
     }
 
     if (LOOSENS.test(text)) return { type: 'loosen' };
@@ -214,7 +233,8 @@ export class Understander {
     }
     // "By the way, I'm allergic to milk" is something to remember, not an order.
     const { exclude_allergens: _known, veg_only: _diet, ...wanted } = request;
-    if ((stated.diet || stated.allergens.length) && !isActionable({ ...wanted, exclude_allergens: [] }))
+    const cannotEat = request.exclude_allergens.length > 0 && CANNOT_EAT.test(text);
+    if ((stated.diet || stated.allergens.length || cannotEat) && !isActionable({ ...wanted, exclude_allergens: [] }))
       return { type: 'note' };
     return { type: 'order', request, actionable: isActionable(request) };
   }
@@ -308,6 +328,13 @@ export class Understander {
     return { ...(diet ? { diet } : {}), allergens: [...allergens] };
   }
 
+  /** "No peanuts" may be an allergy or a taste. Only one of those mistakes is dangerous, so both stick. */
+  private ruledOut(text: string, stated: string[]): string[] {
+    const found = { exclude_allergens: [], exclude_terms: [], unverifiable: [] };
+    this.readExclusions(new Reader(` ${text} `), found);
+    return [...new Set([...stated, ...found.exclude_allergens])];
+  }
+
   /** Reads a message purely as an order, whatever else it might be. */
   orderIn(message: string): OrderRequest {
     return this.request(normalise(message).text);
@@ -335,6 +362,11 @@ export class Understander {
     if (city) request.city = city;
 
     const people = reader.number(/\bfor (\d{1,3})(?: people| persons?| of us)?\b/);
+    const several = /\b(?:or|ya)\b/.test(reader.rest) ? undefined : this.severalDishes(reader.rest, people ?? 1);
+    if (several) {
+      request.all_of = several;
+      reader.rest = reader.rest.replace(/\b\d{1,2}\s*x?\b/g, ' ');
+    }
     const bare = people ?? reader.number(/\b(\d{1,5})\s*x?\b/);
     if (people || (bare && bare <= config.MAX_ITEM_QUANTITY)) request.quantity = bare!;
     else if (bare && bare >= SMALLEST_BARE_AMOUNT && !request.max_price) request.max_total ??= bare;
@@ -373,6 +405,36 @@ export class Understander {
     if (isRequestSized && unknown.length <= MAX_UNKNOWN_WORDS) request.unknown_terms = unknown;
     if (MEAL_WORDS.test(text) && !request.cuisine && request.terms.length === 0) request.meal = true;
     return request;
+  }
+
+  /** "Two dosas and a vada" is two dishes. "Idli and sambar" is one, because menus sell it as one. */
+  private severalDishes(text: string, quantity: number): WantedDish[] | undefined {
+    const wanted: WantedDish[] = [];
+    const [first = '', ...pieces] = text.split(DISH_BREAK);
+    // The split gives a joining word, a punctuation mark, then the text that follows.
+    const parts = [{ joiner: '', part: first }];
+    for (let i = 0; i < pieces.length; i += 3) {
+      parts.push({ joiner: pieces[i] ?? pieces[i + 1] ?? '', part: pieces[i + 2] ?? '' });
+    }
+    const within = (some: string[], all: string[]) => some.every((term) => all.includes(term));
+    for (const { joiner, part } of parts) {
+      const terms = [...new Set(this.dishTerms(part))];
+      if (!this.catalogue.namesADish(terms)) continue;
+      const own = /\b(\d{1,2})\s*x?\b/.exec(part)?.[1];
+      const next = { terms, quantity: own ? Number(own) : quantity };
+      const weak = [',', '.', 'with'].includes(joiner);
+      const twin = wanted.findIndex(
+        (other) =>
+          (within(terms, other.terms) && within(other.terms, terms)) ||
+          (weak && (within(terms, other.terms) || within(other.terms, terms))),
+      );
+      if (twin === -1) wanted.push(next);
+      else if (terms.length > wanted[twin]!.terms.length) wanted[twin] = next;
+    }
+    if (wanted.length < 2) return undefined;
+    const all = wanted.flatMap(({ terms }) => terms);
+    const shareAWord = new Set(all).size < all.length;
+    return !shareAWord && this.catalogue.namesADish(all) ? undefined : wanted;
   }
 
   private readRestaurant(reader: Reader, request: OrderRequest): void {
@@ -447,14 +509,18 @@ export class Understander {
     if (rating && rating <= 5) request.min_rating = rating;
   }
 
-  private readExclusions(reader: Reader, request: OrderRequest): void {
+  private readExclusions(
+    reader: Reader,
+    request: Pick<OrderRequest, 'exclude_allergens' | 'exclude_terms' | 'unverifiable' | 'no_onion_garlic'>,
+  ): void {
     const addAllergen = (term: string) => request.exclude_allergens.push(...canonicalAllergens(term));
     for (const term of ALLERGEN_TERMS) {
-      if (reader.take(new RegExp(`\\b${escape(term)}s?[ -]free\\b`))) addAllergen(term);
+      if (reader.take(new RegExp(`\\b${escape(term)}s?[ -](?:free|allergy|allergies|intolerant|intolerance)\\b`)))
+        addAllergen(term);
     }
     for (;;) {
       const clause = reader.take(
-        /\b(?:no(?! (?:need|problem|issue|idea|thank|matter|worr|rush|hurry|delay|longer|more|less|one|over|above))|without|avoid|allergic to|allergy to|free of|free from|not contain\w*|don'?t want)\s+((?:any |[a-z]+)(?:(?:\s*,\s*|\s+(?:and|or|nor|&)\s+(?:no )?|\s+)[a-z]+){0,3})/,
+        /\b(?:no(?! (?:need|problem|issue|idea|thank|matter|worr|rush|hurry|delay|longer|more|less|one|over|above))|without|avoid|allergic to|allergy to|free of|free from|not contain\w*|don'?t want|(?<!\byou )(?:can'?t|cannot|can not|don'?t|do not|never) (?:eat|have|take|tolerate|digest)(?! (?:(?:too|very|so|anything) )?(?:spicy|hot)))\s+((?:any |[a-z]+)(?:(?:\s*,\s*|\s+(?:and|or|nor|&)\s+(?:no )?|\s+)[a-z]+){0,3})/,
       );
       if (!clause) break;
       let phrase = ` ${clause[1]} `;
@@ -519,6 +585,13 @@ export function isActionable(request: OrderRequest): boolean {
     request.no_onion_garlic ||
     request.sort_by,
   );
+}
+
+/** "But no sambar": says what to leave out and nothing about what to order. */
+export function onlyLeavesOut(request: OrderRequest): boolean {
+  const { exclude_allergens, exclude_terms, unverifiable, no_onion_garlic, ...rest } = request;
+  const leavesOut = exclude_allergens.length || exclude_terms.length || unverifiable.length || no_onion_garlic;
+  return Boolean(leavesOut) && !isActionable({ ...rest, exclude_allergens: [], exclude_terms: [], unverifiable: [] });
 }
 
 /** Combines an answer with the half-specified request it answers. */

@@ -207,6 +207,135 @@ describe('conversations', () => {
   });
 });
 
+describe('mistakes that reached a user once', () => {
+  const dishesIn = (turn: Awaited<ReturnType<Genie['chat']>>) =>
+    (turn.preview?.cart.items ?? []).map(({ name, quantity }) => [name.replace(/ \(.*\)/, ''), quantity]);
+
+  for (const rule of [
+    'no peanuts',
+    'without peanuts',
+    'peanut free',
+    'avoid peanuts please',
+    'I cannot eat peanuts',
+    "I can't have peanuts",
+    'I am allergic to peanuts',
+  ]) {
+    for (const change of ['swap it for something less spicy', 'something cheaper instead', 'swap it for dabeli']) {
+      it(`"${rule}" still holds after "${change}"`, async () => {
+        const { user, say } = await talk({ city: 'Bengaluru', diet: 'veg', budget: 500 });
+        await say(`something spicy under 300, ${rule}`);
+        const offers = await say(change);
+        await say('yes');
+        const eaten = [
+          ...offers.options.map(({ dish_id }) => dish_id),
+          ...(await services.carts.view(user)).items.map(({ dish_id }) => dish_id),
+          ...(await services.orders.list(user)).flatMap(({ items }) => items.map(({ dish_id }) => dish_id)),
+        ];
+        for (const id of eaten) assert.ok(!services.catalogue.dish(id).allergens.includes('peanut'), id);
+      });
+    }
+  }
+
+  it('takes a dish out of the cart when an allergy comes up later', async () => {
+    const { user, say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    await say('dabeli');
+    const reply = await say('oh, no peanuts please');
+    assert.match(reply.reply, /took out Dabeli.*peanut/);
+    assert.equal((await services.carts.view(user)).item_count, 0);
+  });
+
+  it('names the allergy, however it is put', async () => {
+    const { say } = await talk({ city: 'Chennai' });
+    const reply = await say('my friend has a shell fish allergy, crab masala please');
+    assert.equal(reply.kind, 'refusal');
+    assert.match(reply.reply, /contains shellfish/);
+  });
+
+  it('adds several dishes from one kitchen, each with its own quantity', async () => {
+    for (const [message, wanted] of [
+      ['masala dosa and idli sambar', { 'Masala Dosa': 1, 'Idli Sambar': 1 }],
+      ['2 masala dosas and 1 medu vada', { 'Masala Dosa': 2, 'Medu Vada': 1 }],
+      ['two masala dosa, medu vada & idli sambar', { 'Masala Dosa': 2, 'Medu Vada': 1, 'Idli Sambar': 1 }],
+      ['masala dosa and mysore masala dosa', { 'Masala Dosa': 1, 'Mysore Masala Dosa': 1 }],
+    ] as const) {
+      const { say } = await talk({ city: 'Bengaluru', diet: 'veg', budget: 2000 });
+      assert.deepEqual(Object.fromEntries(dishesIn(await say(message))), wanted, message);
+    }
+  });
+
+  it('reads one dish as one dish', () => {
+    for (const message of ['idli and sambar', 'chole with bhature', 'biryani, chicken biryani please', 'pav bhaji']) {
+      assert.equal(understander.orderIn(message).all_of, undefined, message);
+    }
+  });
+
+  it('explains when no one kitchen has everything, and never adds a blocked dish', async () => {
+    const { user, say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    assert.match((await say('masala dosa and gulab jamun')).reply, /one order comes from one restaurant/);
+    const reply = await say('masala dosa and butter chicken');
+    assert.equal(reply.kind, 'refusal');
+    assert.equal((await services.carts.view(user)).item_count, 0);
+  });
+
+  it('keeps several dishes inside a stated budget, or says it cannot', async () => {
+    const { say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    const reply = await say('masala dosa and medu vada under 200');
+    assert.equal(reply.kind, 'question');
+    assert.match(reply.reply, /₹200/);
+    assert.equal((await say('yes')).preview?.cart.items.length, 2);
+  });
+
+  it('does not add food when told what to leave out', async () => {
+    const { say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    const before = dishesIn(await say('masala dosa'));
+    const after = await say('ok but no sambar');
+    assert.deepEqual(dishesIn(after), before);
+    assert.match(after.reply, /sambar/);
+  });
+
+  it('repeats the last order, quantities included', async () => {
+    for (const again of ['order the same again', 'repeat my last order', 'same as last time']) {
+      const { say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+      const first = dishesIn(await say('2 masala dosa'));
+      await say('yes');
+      assert.deepEqual(dishesIn(await say(again)), first, again);
+    }
+  });
+
+  it('"cancel that" drops the open preview, and still cancels a placed order', async () => {
+    const { user, say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    await say('masala dosa');
+    assert.match((await say('actually no wait, cancel that')).reply, /haven't ordered/);
+    assert.equal((await services.orders.list(user)).length, 0);
+    await say('masala dosa');
+    await say('yes');
+    assert.match((await say('cancel it')).reply, /cancelled/);
+  });
+
+  it('understands "khilao"', async () => {
+    const { say } = await talk({ city: 'Bengaluru', diet: 'veg' });
+    const reply = await say('bhai kuch teekha khilao 250 ke andar');
+    assert.equal(reply.kind, 'preview');
+    assert.ok(reply.preview!.cart.total <= 250);
+  });
+
+  it('will not order from another city, and offers something nearby', async () => {
+    const { user, say } = await talk({ city: 'Bengaluru' });
+    const reply = await say('biryani in mumbai');
+    assert.match(reply.reply, /address is in Bengaluru/);
+    assert.equal((await services.carts.view(user)).item_count, 0);
+    for (const { restaurant_id } of reply.options) {
+      assert.equal(services.catalogue.restaurant(restaurant_id).city, 'Bengaluru');
+    }
+  });
+
+  it('says so when the cart is from far away', async () => {
+    const { user, say } = await talk({ city: 'Delhi' });
+    await services.carts.add(user, 'D0001');
+    assert.match((await say('show my cart')).reply, /km from your address/);
+  });
+});
+
 describe('everyday wording', () => {
   const act = (message: string) => understander.read(message).act;
   const request = (message: string) => understander.orderIn(message);

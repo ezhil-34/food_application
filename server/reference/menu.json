@@ -1,0 +1,12 @@
+{
+  "meat_words": ["chicken", "mutton", "lamb", "fish", "prawn", "crab", "beef", "pork", "keema"],
+  "sweet_cuisine": "Desserts",
+  "price_steps": [150, 250, 400],
+  "minute_steps": [30, 45],
+  "chat_starters": [
+    "Something spicy under ₹300",
+    "Lunch in 30 minutes, not too heavy",
+    "Do logon ke liye kuch accha",
+    "Order my usual"
+  ]
+}

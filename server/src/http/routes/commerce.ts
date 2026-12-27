@@ -43,7 +43,7 @@ const menuQuery = searchQuery
 
 const quantity = z.number().int().max(config.MAX_ITEM_QUANTITY);
 
-export function commerceRoutes({ catalogue, carts, orders, suggestions, bus }: Services): Router {
+export function commerceRoutes({ catalogue, carts, orders, handover, suggestions, bus }: Services): Router {
   const router = Router();
 
   router.get('/restaurants', (req, res) => {
@@ -97,6 +97,13 @@ export function commerceRoutes({ catalogue, carts, orders, suggestions, bus }: S
   router.post('/orders/:id/cancel', async (req, res) => {
     const { reason } = z.object({ reason: z.string().max(200).optional() }).parse(req.body ?? {});
     res.json({ order: await orders.cancel(currentUser(req), req.params.id, reason) });
+  });
+
+  router.get('/orders/:id/delivery-code', async (req, res) => {
+    res.json(await handover.codeFor(currentUser(req), req.params.id));
+  });
+  router.post('/orders/:id/received', async (req, res) => {
+    res.json({ order: await handover.confirmReceipt(currentUser(req), req.params.id) });
   });
 
   /** One live stream per browser tab: order progress, cart changes from any assistant, kitchen messages. */

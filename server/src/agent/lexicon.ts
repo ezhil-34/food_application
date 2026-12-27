@@ -1,106 +1,6 @@
+import { HINGLISH } from '../lib/reference.js';
+
 export type Language = 'en' | 'hinglish';
-
-/** Speech recognition in Hindi returns Devanagari. Map the words people order with to their romanised form. */
-const DEVANAGARI: Record<string, string> = {
-  कुछ: 'kuch',
-  तीखा: 'teekha',
-  तीखी: 'teekhi',
-  मीठा: 'meetha',
-  अच्छा: 'accha',
-  सस्ता: 'sasta',
-  हल्का: 'halka',
-  मंगवाओ: 'mangwao',
-  मंगाओ: 'mangwao',
-  मँगवाओ: 'mangwao',
-  भेजो: 'bhejo',
-  भेज: 'bhej',
-  चाहिए: 'chahiye',
-  खाना: 'khana',
-  ऑर्डर: 'order',
-  हाँ: 'haan',
-  हां: 'haan',
-  जी: 'ji',
-  नहीं: 'nahi',
-  मत: 'mat',
-  एक: 'ek',
-  दो: 'do',
-  तीन: 'teen',
-  चार: 'chaar',
-  पांच: 'paanch',
-  पाँच: 'paanch',
-  और: 'aur',
-  कर: 'kar',
-  करो: 'karo',
-  हटा: 'hata',
-  बदल: 'badal',
-  के: 'ke',
-  अंदर: 'andar',
-  में: 'mein',
-  तक: 'tak',
-  से: 'se',
-  कम: 'kam',
-  मिनट: 'minute',
-  रुपये: 'rupaye',
-  रुपए: 'rupaye',
-  बिना: 'bina',
-  मेरा: 'mera',
-  लिए: 'liye',
-  लोगों: 'logon',
-  कहाँ: 'kahan',
-  कहां: 'kahan',
-  है: 'hai',
-  कैंसल: 'cancel',
-  भूख: 'bhook',
-  लगी: 'lagi',
-  नट्स: 'nuts',
-  बिरयानी: 'biryani',
-  चिकन: 'chicken',
-  मटन: 'mutton',
-  पनीर: 'paneer',
-  डोसा: 'dosa',
-  इडली: 'idli',
-  अंडा: 'anda',
-  मछली: 'machli',
-  झींगा: 'jhinga',
-  चावल: 'chawal',
-  दाल: 'dal',
-  चाट: 'chaat',
-  नूडल्स: 'noodles',
-  मूंगफली: 'moongfali',
-  मूँगफली: 'moongfali',
-  दूध: 'doodh',
-  जैन: 'jain',
-  शाकाहारी: 'veg',
-  कार्ट: 'cart',
-  दिखाओ: 'dikhao',
-  जल्दी: 'jaldi',
-};
-
-const NUMBER_WORDS: Record<string, number> = {
-  one: 1,
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-  ten: 10,
-  couple: 2,
-  dozen: 12,
-  ek: 1,
-  teen: 3,
-  chaar: 4,
-  char: 4,
-  paanch: 5,
-  panch: 5,
-  chhe: 6,
-  saat: 7,
-  aath: 8,
-  nau: 9,
-  das: 10,
-};
 
 /** Hinglish phrases rewritten as English, longest and most specific first. The parser then handles one language. */
 const PHRASES: Array<[RegExp, string]> = [
@@ -125,10 +25,14 @@ const PHRASES: Array<[RegExp, string]> = [
   [/\b(?:hata do|hata|nikaal do|nikal do)\b/g, 'remove'],
   [/\b(?:kya khaun|kya khaye|kya khayein|kya khau)\b/g, 'suggest'],
   [/\bmausam\b/g, 'weather'],
+  [/\b(?:wahi|same) (?:phir se|dobara)\b|\b(?:phir se|dobara) (?:wahi|same)\b/g, 'same again'],
   [/\b(?:bhook|bhookh)( lagi)?( hai)?\b/g, 'hungry'],
   [/\bkuch (?:accha|achha|acha|bhi)\b/g, 'something nice'],
   [/\bkuch\b/g, 'something'],
-  [/\b(?:mangwao|mangwa do|mangwa|mangao|bhej ?do|bhejo|dila do|chahiye|khana hai|khila do)\b/g, 'order'],
+  [
+    /\b(?:mangwao|mangwa do|mangwa|mangao|bhej ?do|bhejo|dila do|chahiye|khana hai|khila ?do|khila ?dijiye|khilao|khilaiye|khila)\b/g,
+    'order',
+  ],
   [/\b(?:teekha|teekhi|tikha|chatpata|masaledar)\b/g, 'spicy'],
   [/\b(?:meetha|mithai|meethi)\b/g, 'dessert'],
   [/\b(?:sasta|saste|sasti)\b/g, 'cheap'],
@@ -161,15 +65,16 @@ export function normalise(raw: string): Normalised {
   const romanised = raw
     .normalize('NFC')
     .replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x0966))
-    .replace(/[\u0900-\u097F]+/g, (word) => DEVANAGARI[word] ?? word)
+    .replace(/[\u0900-\u097F]+/g, (word) => HINGLISH.devanagari[word] ?? word)
     .toLowerCase()
     .replace(/[’‘]/g, "'")
+    .replace(/&/g, ' and ')
     .replace(/[:;!?\n—–]+/g, ' . ')
     .replace(/[^\p{L}\p{M}\p{N}\s₹'.,/-]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  const withDigits = romanised.replace(/\b[a-z]+\b/g, (word) => String(NUMBER_WORDS[word] ?? word));
+  const withDigits = romanised.replace(/\b[a-z]+\b/g, (word) => String(HINGLISH.numbers[word] ?? word));
   const rewritten = PHRASES.reduce(
     (current, [pattern, replacement]) => current.replace(pattern, replacement),
     withDigits,

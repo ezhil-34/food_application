@@ -1,0 +1,23 @@
+[
+  {
+    "says": "Something spicy under ₹300, no peanuts, I'm vegetarian",
+    "diet": "veg",
+    "allergens": ["peanut"],
+    "city": "Bengaluru",
+    "filters": { "min_spice": 3, "max_total": 300 }
+  },
+  {
+    "says": "Do logon ke liye chicken biryani bhej do",
+    "diet": "nonveg",
+    "allergens": ["dairy"],
+    "city": "Hyderabad",
+    "filters": { "query": "chicken biryani", "quantity": 2 }
+  },
+  {
+    "says": "कुछ मीठा मंगवाओ, बिना नट्स",
+    "diet": "jain",
+    "allergens": ["peanut", "tree_nut"],
+    "city": "Pune",
+    "filters": { "cuisine": "Desserts" }
+  }
+]

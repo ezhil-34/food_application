@@ -4,7 +4,8 @@ export type Diet = (typeof DIETS)[number];
 export const VEG_TYPES = ['veg', 'egg', 'nonveg'] as const;
 export type VegType = (typeof VEG_TYPES)[number];
 
-export type Role = 'user' | 'partner';
+export const ROLES = ['user', 'partner'] as const;
+export type Role = (typeof ROLES)[number];
 
 export const ORDER_STATUSES = [
   'PLACED',
@@ -36,6 +37,8 @@ export interface User extends DinerProfile {
   name: string;
   role: Role;
   restaurant_id: string | null;
+  /** False until the person has listed their allergies or said they have none. */
+  allergens_confirmed: boolean;
   /** Demo and eval accounts. Demo partners only ever see sandbox orders. */
   sandbox: boolean;
   created_at: string;
@@ -164,6 +167,40 @@ export interface Order {
   updated_at: string;
 }
 
+/** Only ever sent to the customer who placed the order. */
+export interface DeliveryCode {
+  order_id: string;
+  restaurant_name: string;
+  code: string;
+  message: string;
+}
+
+/** What a rider's link shows. */
+export interface DeliveryView {
+  status: OrderStatus;
+  restaurant_name: string;
+  /** Null when the delivery is over. */
+  drop: { customer_name: string; address: string; items: Array<{ name: string; quantity: number }> } | null;
+}
+
+export interface PartnerInvite {
+  id: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  city: string;
+  /** Last characters of the code, to tell invites apart. */
+  hint: string;
+  status: 'active' | 'used' | 'expired';
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+}
+
+export interface AdminOverview {
+  restaurants: Array<Pick<Restaurant, 'id' | 'name' | 'city'> & { has_partner: boolean }>;
+  invites: PartnerInvite[];
+}
+
 export interface ToolCallTrace {
   id: string;
   tool: string;
@@ -225,7 +262,8 @@ export interface Closest {
   dropped: string[];
 }
 
-export type TimeSlot = 'breakfast' | 'lunch' | 'snacks' | 'dinner' | 'late night';
+export const TIME_SLOTS = ['breakfast', 'lunch', 'snacks', 'dinner', 'late night'] as const;
+export type TimeSlot = (typeof TIME_SLOTS)[number];
 
 export interface Weather {
   temperature_c: number;
@@ -274,10 +312,15 @@ export interface KitchenMessage {
   created_at: string;
 }
 
+/** One conversation as one side sees it. */
 export interface KitchenThread {
+  restaurant_id: string;
+  restaurant_name: string;
   user_id: string;
   user_name: string;
   last_message: string;
+  /** Messages from the other side that this side has not opened. */
+  unread: number;
   updated_at: string;
 }
 
@@ -324,7 +367,6 @@ export interface PartnerDashboard {
   restaurant: RestaurantView;
   dishes: DishView[];
   orders: Order[];
-  threads: KitchenThread[];
   read_only: boolean;
 }
 
@@ -355,8 +397,11 @@ export interface Meta {
   default_budget: number;
   max_item_quantity: number;
   order_stage_ms: number;
+  delivery_code_length: number;
+  price_steps: number[];
+  minute_steps: number[];
+  chat_starters: string[];
   demo_enabled: boolean;
-  partner_signup_enabled: boolean;
   assistant: { engine: 'llm' | 'planner'; model: string | null };
   tools: Array<{ name: string; title: string; description: string }>;
 }

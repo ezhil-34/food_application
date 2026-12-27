@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { api } from '../lib/api';
 import { timeOf } from '../lib/format';
 import { useAction } from '../lib/hooks';
 import { useSession } from '../lib/session';
@@ -6,16 +7,28 @@ import type { KitchenMessage } from '../lib/types';
 import { Problem, Spinner } from './ui';
 
 interface Props {
-  me: KitchenMessage['sender'];
   restaurantId: string;
   customerId: string;
-  load: () => Promise<{ messages: KitchenMessage[] }>;
-  send: (text: string) => Promise<{ message: KitchenMessage }>;
 }
 
-/** Direct line between a diner and a kitchen. Both sides use this component. */
-export function KitchenChat({ me, restaurantId, customerId, load, send }: Props) {
-  const { latestKitchenMessage } = useSession();
+const sideOf = {
+  user: (restaurantId: string, _customerId: string) => ({
+    load: () => api.kitchenThread(restaurantId),
+    send: (text: string) => api.messageKitchen(restaurantId, text),
+    markRead: () => api.markKitchenRead(restaurantId),
+  }),
+  partner: (_restaurantId: string, customerId: string) => ({
+    load: () => api.partner.thread(customerId),
+    send: (text: string) => api.partner.message(customerId, text),
+    markRead: () => api.partner.markRead(customerId),
+  }),
+};
+
+/** Direct line between a customer and a restaurant. Both sides use this component. */
+export function KitchenChat({ restaurantId, customerId }: Props) {
+  const { user, latestKitchenMessage, reconnects, refreshThreads } = useSession();
+  const me = user.role;
+  const { load, send, markRead } = sideOf[me](restaurantId, customerId);
   const [messages, setMessages] = useState<KitchenMessage[] | null>(null);
   const [text, setText] = useState('');
   const list = useRef<HTMLOListElement>(null);
@@ -28,12 +41,21 @@ export function KitchenChat({ me, restaurantId, customerId, load, send }: Props)
     void loader.run();
   }, [restaurantId, customerId, loader.run]);
   useEffect(() => {
+    if (reconnects > 0) void loader.run();
+  }, [reconnects, loader.run]);
+  useEffect(() => {
     if (latestKitchenMessage?.restaurant_id === restaurantId && latestKitchenMessage.user_id === customerId)
       add(latestKitchenMessage);
   }, [latestKitchenMessage, restaurantId, customerId]);
   useEffect(() => {
     list.current?.scrollTo({ top: list.current.scrollHeight });
   }, [messages]);
+
+  // Showing a message is reading it.
+  const lastIncoming = messages?.findLast(({ sender }) => sender !== me)?.id;
+  useEffect(() => {
+    if (lastIncoming) void markRead().then(refreshThreads, () => {});
+  }, [lastIncoming, restaurantId, customerId, refreshThreads]);
 
   const post = useAction(async () => {
     const { message } = await send(text.trim());
@@ -46,7 +68,11 @@ export function KitchenChat({ me, restaurantId, customerId, load, send }: Props)
   return (
     <div className="space-y-3">
       <ol ref={list} className="scroll-thin max-h-72 min-h-24 space-y-2 overflow-y-auto" aria-live="polite">
-        {messages.length === 0 && <li className="text-ink-2">No messages yet. Ask about spice, packing or timing.</li>}
+        {messages.length === 0 && (
+          <li className="text-ink-2">
+            {me === 'user' ? 'No messages yet. Ask about ingredients, spice or timing.' : 'No messages yet.'}
+          </li>
+        )}
         {messages.map((message) => (
           <li
             key={message.id}

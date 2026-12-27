@@ -1,4 +1,4 @@
-import { allergenLabel, dishAllergens, KNOWN_ALLERGENS, nameMentions } from './allergens.js';
+import { allergenLabel, dishAllergens, isTracked, nameMentions } from './allergens.js';
 import type { Diet, DinerProfile, Dish } from '../types.js';
 
 export type SafetyCode = 'DIET_VIOLATION' | 'ALLERGEN_VIOLATION';
@@ -60,8 +60,7 @@ export function explainBlocked(dishes: Dish[], eater: Eater, examples: number): 
 }
 
 /** Allergens we have no menu data for. Callers must say so instead of implying a dish is safe. */
-export const untrackedAllergens = (allergens: readonly string[]) =>
-  allergens.filter((id) => !KNOWN_ALLERGENS.includes(id));
+export const untrackedAllergens = (allergens: readonly string[]) => allergens.filter((id) => !isTracked(id));
 
 /** Diets ordered from least to most restrictive; used when a message narrows the saved profile. */
 const STRICTNESS: Diet[] = ['nonveg', 'eggetarian', 'veg', 'jain'];

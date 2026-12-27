@@ -7,6 +7,7 @@ Object.assign(process.env, {
   LLM_API_KEY: '',
   LLM_MODEL: '',
   PARTNER_INVITE_SECRET: 'test-invite-secret',
+  ADMIN_KEY: 'test-admin-key-0123456789',
   RATE_LIMIT_ENABLED: 'false',
   DELIVERY_FEE: '29',
   TAX_RATE: '0.05',

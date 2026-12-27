@@ -28,7 +28,6 @@ interface GroupDoc {
   created_at: string;
 }
 
-const MAX_PARTICIPANTS = 20;
 const HOST = 'host';
 
 /** A shared basket. The link lets friends join; each friend can only edit their own dishes. */
@@ -131,8 +130,8 @@ export class GroupOrders {
     const guestToken = randomToken('gst', 18);
     const participantId = readableId('P', 4);
     const group = await this.edit(id, (doc) => {
-      if (doc.participants.length >= MAX_PARTICIPANTS) {
-        throw new AppError('GROUP_FULL', `A group order holds up to ${MAX_PARTICIPANTS} people.`, 409);
+      if (doc.participants.length >= config.MAX_GROUP_PARTICIPANTS) {
+        throw new AppError('GROUP_FULL', `A group order holds up to ${config.MAX_GROUP_PARTICIPANTS} people.`, 409);
       }
       return {
         ...doc,

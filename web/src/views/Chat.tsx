@@ -10,12 +10,6 @@ import { useSession } from '../lib/session';
 import { speak, type SpokenLanguage } from '../lib/speech';
 import type { ChatMessage, DishOption, Suggestion } from '../lib/types';
 
-const STARTERS = [
-  'Something spicy under ₹300',
-  'Lunch in 30 minutes, not too heavy',
-  'Do logon ke liye kuch accha',
-  'Order my usual',
-];
 const ORDINALS = ['first', 'second', 'third'];
 
 interface LiveTurn {
@@ -93,7 +87,7 @@ function Reply({ message, latest, onSend }: { message: ChatMessage; latest: bool
 }
 
 function Welcome({ onSend }: { onSend: (text: string) => void }) {
-  const { user } = useSession();
+  const { user, meta } = useSession();
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   useEffect(() => {
     void api.suggestions().then(setSuggestion, () => {});
@@ -105,7 +99,7 @@ function Welcome({ onSend }: { onSend: (text: string) => void }) {
         What do you feel like{user.sandbox ? '' : `, ${user.name.split(' ')[0]}`}?
       </h1>
       <ul className="scroll-thin -mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:flex-wrap">
-        {STARTERS.map((starter) => (
+        {meta.chat_starters.map((starter) => (
           <li key={starter}>
             <button type="button" className="chip" onClick={() => onSend(starter)}>
               {starter}

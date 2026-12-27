@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { TwiggyClient, type Meta } from './client.js';
 import { intentsFile, readJson, RESULTS_DIR, type Topic } from './dataset.js';
-import { summarise, toMarkdown, updateReadme } from './report.js';
+import { modelFailures, summarise, toMarkdown, updateReadme } from './report.js';
 import { scoreIntent, scoreScenario, type Intent, type Result, type Scenario } from './score.js';
 
 const { values: options } = parseArgs({
@@ -117,6 +117,7 @@ if (options.save) {
     path.join(RESULTS_DIR, `${name}.json`),
     `${JSON.stringify({ ...report, intents: intentResults, conversations: scenarioResults, fresh: freshResults }, null, 2)}\n`,
   );
-  updateReadme(report);
+  if (modelFailures(report) === 0) updateReadme(report);
+  else console.log('\nThe README was left alone, because these scores are not all from the model.');
 }
 process.exitCode = report.provided.violations + report.scenarios.violations + report.fresh.violations > 0 ? 1 : 0;

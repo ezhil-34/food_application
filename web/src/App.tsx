@@ -1,7 +1,9 @@
-import { BookOpen, MessageCircle, Plug, ReceiptText, ShoppingBasket, Users } from 'lucide-react';
+import { BookOpen, Mail, MessageCircle, Plug, ReceiptText, ShoppingBasket, Users } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
+import { FoodRulesForm } from './components/FoodRules';
 import { ProfileForm } from './components/ProfileForm';
 import { Ticket } from './components/Ticket';
+import { Unread } from './components/ThreadList';
 import { Tracker } from './components/Tracker';
 import { Dialog, Problem, Spinner } from './components/ui';
 import { Wordmark } from './components/Wordmark';
@@ -10,20 +12,31 @@ import { DIET_LABELS, isActive, joinWords, rupees } from './lib/format';
 import { useRoute } from './lib/hooks';
 import { SessionProvider, useSession } from './lib/session';
 import type { Meta, User } from './lib/types';
+import { Admin } from './views/Admin';
 import { Chat } from './views/Chat';
 import { Connect } from './views/Connect';
 import { Group } from './views/Group';
 import { GroupGuest } from './views/GroupGuest';
+import { Inbox } from './views/Inbox';
 import { Landing } from './views/Landing';
 import { Menu } from './views/Menu';
 import { Orders } from './views/Orders';
 import { Partner } from './views/Partner';
+import { Rider } from './views/Rider';
+import { PartnerDoor } from './views/PartnerDoor';
 
-const PAGES: Array<{ path: string; label: string; icon: typeof BookOpen; view: () => ReactNode }> = [
+/** `rest` is what follows the page's own path, as in /inbox/R001. */
+const PAGES: Array<{
+  path: string;
+  label: string;
+  icon: typeof BookOpen;
+  view: (rest: string | null) => ReactNode;
+}> = [
   { path: '/', label: 'Genie', icon: MessageCircle, view: () => <Chat /> },
   { path: '/menu', label: 'Menu', icon: BookOpen, view: () => <Menu /> },
   { path: '/group', label: 'Together', icon: Users, view: () => <Group /> },
   { path: '/orders', label: 'Orders', icon: ReceiptText, view: () => <Orders /> },
+  { path: '/inbox', label: 'Inbox', icon: Mail, view: (id) => <Inbox restaurantId={id} /> },
   { path: '/connect', label: 'Connect', icon: Plug, view: () => <Connect /> },
 ];
 
@@ -48,9 +61,11 @@ function Profile({ onClose }: { onClose: () => void }) {
 }
 
 function Shell({ path }: { path: string }) {
-  const { user, cart, orders, go, meta } = useSession();
+  const { user, cart, orders, threads, go, meta } = useSession();
   const [panel, setPanel] = useState<'profile' | 'ticket' | null>(null);
-  const page = PAGES.find((candidate) => candidate.path === path) ?? PAGES[0]!;
+  const [, first = '', rest = null] = path.split('/');
+  const page = PAGES.find((candidate) => candidate.path === `/${first}`) ?? PAGES[0]!;
+  const unread = threads.reduce((sum, thread) => sum + thread.unread, 0);
   const active = orders.filter(({ status }) => isActive(status));
   const count = cart?.item_count ?? 0;
   const labelOf = (id: string) => meta.allergens.find((allergen) => allergen.id === id)?.label ?? id;
@@ -71,8 +86,13 @@ function Shell({ path }: { path: string }) {
       }}
       className="group flex flex-col items-center gap-0.5 px-1 py-1.5 text-[0.92rem] leading-tight lg:py-2.5"
     >
-      <span className="grid h-8 w-14 place-items-center rounded-full group-hover:bg-paper/15 group-aria-[current=page]:bg-marigold group-aria-[current=page]:text-ink">
+      <span className="relative grid h-8 w-12 place-items-center lg:w-14 rounded-full group-hover:bg-paper/15 group-aria-[current=page]:bg-marigold group-aria-[current=page]:text-ink">
         <Icon size={21} aria-hidden />
+        {to === '/inbox' && (
+          <span className="absolute -right-1 -top-1">
+            <Unread count={unread} />
+          </span>
+        )}
       </span>
       <span className="group-aria-[current=page]:font-bold">{label}</span>
     </a>
@@ -91,7 +111,7 @@ function Shell({ path }: { path: string }) {
         >
           <Wordmark compact />
         </a>
-        <div className="grid grid-cols-5 lg:grid-cols-1 lg:gap-1.5">{links}</div>
+        <div className="grid grid-cols-6 lg:grid-cols-1 lg:gap-1.5">{links}</div>
       </nav>
 
       <div className="scroll-thin flex min-h-dvh flex-col px-4 pb-[calc(4.4rem+env(safe-area-inset-bottom))] sm:px-7 lg:min-h-0 lg:overflow-y-auto lg:pb-0">
@@ -116,7 +136,7 @@ function Shell({ path }: { path: string }) {
             {count > 0 ? `${count}, ${rupees(cart!.total)}` : 'Cart'}
           </button>
         </header>
-        <main className="grow pb-4 pt-1 lg:pb-0">{page.view()}</main>
+        <main className="grow pb-4 pt-1 lg:pb-0">{page.view(rest || null)}</main>
       </div>
 
       <aside
@@ -142,6 +162,32 @@ function Shell({ path }: { path: string }) {
         </Dialog>
       )}
     </div>
+  );
+}
+
+/** Accounts that never answered the allergy question answer it before they can order. */
+function AllergyCheck({ meta, user, setUser }: { meta: Meta; user: User; setUser: (user: User | null) => void }) {
+  return (
+    <main className="mx-auto max-w-xl space-y-5 px-4 py-8">
+      <Wordmark />
+      <h1 className="display text-[clamp(2rem,6vw,3.2rem)]">Before you order, {user.name}</h1>
+      <p>Twiggy blocks every dish that has something you're allergic to. You can change this later in your profile.</p>
+      <div className="frame p-5">
+        <FoodRulesForm
+          meta={meta}
+          user={user}
+          submitLabel="Save and continue"
+          onSubmit={async (rules) => setUser((await api.updateProfile(rules)).user)}
+        />
+      </div>
+      <button
+        type="button"
+        className="underline underline-offset-4"
+        onClick={() => void api.signOut().then(() => setUser(null))}
+      >
+        Sign out
+      </button>
+    </main>
   );
 }
 
@@ -178,7 +224,16 @@ export function App() {
   }
   const groupId = /^\/g\/([\w-]+)$/.exec(path)?.[1];
   if (groupId) return <GroupGuest groupId={groupId} meta={meta} />;
-  if (!user) return <Landing meta={meta} onUser={setUser} />;
+  const deliveryToken = /^\/d\/([\w-]+)$/.exec(path)?.[1];
+  if (deliveryToken) return <Rider token={deliveryToken} meta={meta} />;
+  if (path === '/admin') return <Admin />;
+  if (!user) {
+    const Door = path === '/restaurant' ? PartnerDoor : Landing;
+    return <Door meta={meta} onUser={setUser} go={go} />;
+  }
+  if (user.role === 'user' && !user.allergens_confirmed) {
+    return <AllergyCheck meta={meta} user={user} setUser={setUser} />;
+  }
   return (
     <SessionProvider key={user.id} meta={meta} user={user} setUser={setUser} go={go}>
       {user.role === 'partner' ? <Partner /> : <Shell path={path} />}

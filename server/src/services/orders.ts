@@ -5,10 +5,12 @@ import { untrackedAllergens } from '../lib/guardrails.js';
 import { rupees } from '../lib/pricing.js';
 import { readableId } from '../lib/secrets.js';
 import type { Store } from '../store/index.js';
+import type { StoreTransaction } from '../store/types.js';
 import type { CartView, Order, OrderPreview, OrderStatus, User } from '../types.js';
 import type { CartDoc, CartService } from './cart.js';
 import type { Catalogue } from './catalogue.js';
 import type { EventBus } from './events.js';
+import { closeHandover, newHandover, type HandoverDoc } from './handover.js';
 
 interface ConfirmationDoc {
   id: string;
@@ -17,6 +19,8 @@ interface ConfirmationDoc {
   order_id: string | null;
   total: number;
   delivery_address: string;
+  /** Set once place_order has refused a large total, which is when the user has to be asked again. */
+  asked_again?: boolean;
   expires_at: string;
   created_at: string;
 }
@@ -50,6 +54,12 @@ const STATUS_NOTES: Record<OrderStatus, string> = {
 export const ACTIVE_STATUSES = (Object.keys(TRANSITIONS) as OrderStatus[]).filter((s) => TRANSITIONS[s].length > 0);
 
 export const nextStage = (status: OrderStatus): OrderStatus | null => TRANSITIONS[status][0] ?? null;
+
+/**
+ * Who is moving the order. Being delivered needs proof: the customer's code or the customer
+ * themselves. The simulator may only finish orders that no real kitchen is looking after.
+ */
+export type Mover = 'simulator' | 'kitchen' | 'code' | 'customer' | 'undelivered';
 
 const RECENT_ORDERS = 30;
 const newestFirst = (a: Order, b: Order) => b.created_at.localeCompare(a.created_at);
@@ -85,17 +95,19 @@ export class OrderService {
     });
 
     const highValue = cart.requires_high_value_confirm;
+    const warnings = this.warnings(user, cart);
     return {
       confirmation_id: id,
       expires_at: expiresAt,
       cart,
       delivery_address: user.address,
       high_value_warning: highValue,
-      warnings: this.warnings(user, cart),
+      warnings,
       message:
         `Show this preview to the user and wait for an explicit yes before calling place_order.` +
+        (warnings.length ? ` Tell the user: ${warnings.join(' ')}` : '') +
         (highValue
-          ? ` The total is above ${rupees(config.HIGH_VALUE_THRESHOLD)}, so ask a second time and only then pass confirm_high_value=true.`
+          ? ` place_order refuses a total above ${rupees(config.HIGH_VALUE_THRESHOLD)} the first time. Then ask a second time, and only after that yes call it again with confirm_high_value=true.`
           : ''),
     };
   }
@@ -123,7 +135,7 @@ export class OrderService {
       throw new AppError('CONFIRMATION_REQUIRED', 'place_order needs the confirmation_id from preview_order.');
     }
 
-    const order = await this.store.transaction(async (tx) => {
+    const outcome = await this.store.transaction(async (tx) => {
       const confirmation = await tx.get<ConfirmationDoc>('order_confirmations', id);
       const cartDoc = await tx.get<CartDoc>('carts', user.id);
 
@@ -145,14 +157,10 @@ export class OrderService {
       const cart = this.carts.assertOrderable(user, cartDoc);
       if (cart.total !== confirmation.total || user.address !== confirmation.delivery_address) throw changed();
 
-      if (cart.requires_high_value_confirm && !confirmHighValue) {
-        throw new AppError(
-          'HIGH_VALUE_CONFIRMATION_REQUIRED',
-          `The total of ${rupees(cart.total)} is above ${rupees(config.HIGH_VALUE_THRESHOLD)}. ` +
-            `Ask the user again, stating the total, and pass confirm_high_value=true only if they agree.`,
-          409,
-          { total: cart.total, threshold: config.HIGH_VALUE_THRESHOLD },
-        );
+      // The flag alone proves nothing: a caller could send it on the first try. So the first try is always refused.
+      if (cart.requires_high_value_confirm && !(confirmHighValue && confirmation.asked_again)) {
+        tx.set('order_confirmations', id, { ...confirmation, asked_again: true });
+        return { refused: cart.total, placed: null };
       }
 
       const now = new Date().toISOString();
@@ -185,8 +193,19 @@ export class OrderService {
       tx.set('orders', placed.id, placed);
       tx.set('order_confirmations', id, { ...confirmation, status: 'USED', order_id: placed.id });
       tx.delete('carts', user.id);
-      return placed;
+      return { refused: null, placed };
     });
+    // Thrown out here because a transaction that throws would not save asked_again.
+    if (outcome.refused !== null) {
+      throw new AppError(
+        'HIGH_VALUE_CONFIRMATION_REQUIRED',
+        `The total of ${rupees(outcome.refused)} is above ${rupees(config.HIGH_VALUE_THRESHOLD)}. ` +
+          `Ask the user again, stating the total, and pass confirm_high_value=true only if they agree.`,
+        409,
+        { total: outcome.refused, threshold: config.HIGH_VALUE_THRESHOLD },
+      );
+    }
+    const order = outcome.placed;
 
     this.bus.emit('order', order);
     this.bus.emit('cart', { user_id: user.id, cart: this.carts.quote(user, null) });
@@ -215,18 +234,24 @@ export class OrderService {
       .slice(0, RECENT_ORDERS * 2);
   }
 
+  private async hasPartner(tx: StoreTransaction, restaurantId: string): Promise<boolean> {
+    return (await tx.find('users', { restaurant_id: restaurantId, role: 'partner', sandbox: false })).length > 0;
+  }
+
   /** Every status change goes through here, so an order can only move along the lifecycle. */
   async transition(
     orderId: string,
     to: OrderStatus,
-    options: { note?: string; authorise?: (order: Order) => boolean } = {},
+    options: { note?: string; authorise?: (order: Order) => boolean; via?: Mover } = {},
   ): Promise<Order> {
+    const via = options.via ?? 'simulator';
     const updated = await this.store.transaction(async (tx) => {
       const order = await tx.get<Order>('orders', orderId.trim().toUpperCase());
       if (!order || (options.authorise && !options.authorise(order))) {
         throw notFound(`Order ${orderId}`, 'ORDER_NOT_FOUND');
       }
-      if (!TRANSITIONS[order.status].includes(to)) {
+      const givingUp = via === 'undelivered' && order.status === 'OUT_FOR_DELIVERY' && to === 'CANCELLED';
+      if (!TRANSITIONS[order.status].includes(to) && !givingUp) {
         const readable = order.status.toLowerCase().replaceAll('_', ' ');
         throw new AppError(
           to === 'CANCELLED' ? 'CANNOT_CANCEL' : 'INVALID_TRANSITION',
@@ -236,6 +261,20 @@ export class OrderService {
           409,
           { status: order.status },
         );
+      }
+      const handover = await tx.get<HandoverDoc>('handovers', order.id);
+      if (to === 'DELIVERED' && (via === 'kitchen' || (via === 'simulator' && handover?.required))) {
+        throw new AppError(
+          'DELIVERY_CODE_REQUIRED',
+          'Enter the code the customer gave the rider to finish this delivery.',
+          409,
+        );
+      }
+      if (to === 'OUT_FOR_DELIVERY') {
+        const required = via === 'kitchen' || (!order.sandbox && (await this.hasPartner(tx, order.restaurant_id)));
+        tx.set('handovers', order.id, newHandover(order.id, required));
+      } else if (handover) {
+        tx.set('handovers', order.id, closeHandover(handover));
       }
       const now = new Date().toISOString();
       const next: Order = {
@@ -282,10 +321,12 @@ export class OrderService {
   }
 
   /** Gives a demo account one delivered order so "my usual" has something to remember. */
-  async seedPastOrder(user: User): Promise<void> {
-    const [hit] = this.catalogue.search(user, { max_total: user.budget, limit: 1 }).restaurants;
-    const dish = hit?.top_dishes[0];
-    if (!hit || !dish) return;
+  async seedPastOrder(user: User, restaurantId: string): Promise<void> {
+    const affordable = { max_total: user.budget };
+    const dish =
+      this.catalogue.menu(user, restaurantId, affordable).dishes[0] ??
+      this.catalogue.search(user, { ...affordable, limit: 1 }).restaurants[0]?.top_dishes[0];
+    if (!dish) return;
     const cart = this.carts.quote(user, {
       user_id: user.id,
       lines: [{ dish_id: dish.id, quantity: 1 }],
@@ -298,8 +339,8 @@ export class OrderService {
       id,
       user_id: user.id,
       user_name: user.name,
-      restaurant_id: hit.id,
-      restaurant_name: hit.name,
+      restaurant_id: dish.restaurant_id,
+      restaurant_name: dish.restaurant_name,
       items: [{ dish_id: dish.id, name: dish.name, quantity: 1, unit_price: dish.price, line_total: dish.price }],
       subtotal: cart.subtotal,
       delivery_fee: cart.delivery_fee,

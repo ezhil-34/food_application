@@ -4,6 +4,8 @@ import { CartService } from './cart.js';
 import { Catalogue } from './catalogue.js';
 import { EventBus } from './events.js';
 import { GroupOrders } from './groupOrders.js';
+import { HandoverService } from './handover.js';
+import { InviteService } from './invites.js';
 import { KitchenChat } from './kitchenChat.js';
 import { LifecycleSimulator } from './lifecycle.js';
 import { OrderService } from './orders.js';
@@ -14,13 +16,16 @@ export async function createServices(store: Store) {
   const catalogue = await Catalogue.open(store);
   const carts = new CartService(store, catalogue, bus);
   const orders = new OrderService(store, catalogue, carts, bus);
+  const invites = new InviteService(store, catalogue);
   return {
     store,
     bus,
     catalogue,
     carts,
     orders,
-    accounts: new AccountService(store, catalogue),
+    invites,
+    accounts: new AccountService(store, catalogue, invites),
+    handover: new HandoverService(store, orders),
     groups: new GroupOrders(store, catalogue, carts, orders, bus),
     kitchen: new KitchenChat(store, catalogue, bus),
     suggestions: new Suggestions(catalogue),

@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
+import { SignIn } from '../components/Credentials';
+import { FoodRulesForm } from '../components/FoodRules';
 import { MatchboxLabel } from '../components/MatchboxLabel';
 import { ProfileForm } from '../components/ProfileForm';
-import { CopyButton, Dialog, Field, Problem, VegMark } from '../components/ui';
+import { CopyButton, Dialog, Field, VegMark } from '../components/ui';
 import { Wordmark } from '../components/Wordmark';
 import { api } from '../lib/api';
 import { DIET_LABELS, joinWords, plural, rupees } from '../lib/format';
-import { useAction } from '../lib/hooks';
-import type { DirectoryEntry, Meta, ShowcaseExample, User } from '../lib/types';
+import type { Meta, ShowcaseExample, User } from '../lib/types';
 
-type Panel = 'signin' | 'signup' | 'partner' | null;
+type Panel = 'signin' | 'signup' | 'demo' | null;
 
 /** Real requests answered live by the server, so this page can never promise what search cannot do. */
 function Examples({ examples }: { examples: ShowcaseExample[] }) {
@@ -56,101 +57,6 @@ function Examples({ examples }: { examples: ShowcaseExample[] }) {
   );
 }
 
-function Credentials({ creating }: { creating?: boolean }) {
-  return (
-    <>
-      <Field label="Email">
-        <input name="email" type="email" required maxLength={200} autoComplete="email" className="field" />
-      </Field>
-      <Field label="Password" {...(creating ? { hint: 'At least 8 characters.' } : {})}>
-        <input
-          name="password"
-          type="password"
-          required
-          minLength={creating ? 8 : 1}
-          maxLength={200}
-          autoComplete={creating ? 'new-password' : 'current-password'}
-          className="field"
-        />
-      </Field>
-    </>
-  );
-}
-
-function SignIn({ onUser, onCreate }: { onUser: (user: User) => void; onCreate: () => void }) {
-  const submit = useAction(async (form: FormData) =>
-    onUser((await api.signIn(String(form.get('email')), String(form.get('password')))).user),
-  );
-  return (
-    <form
-      className="space-y-5"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit.run(new FormData(event.currentTarget));
-      }}
-    >
-      <Credentials />
-      {submit.error && <Problem>{submit.error}</Problem>}
-      <button type="submit" className="btn btn-ink w-full text-lg" disabled={submit.busy}>
-        Sign in
-      </button>
-      <p>
-        New here?{' '}
-        <button type="button" className="underline underline-offset-4" onClick={onCreate}>
-          Create an account
-        </button>
-      </p>
-    </form>
-  );
-}
-
-function PartnerSignUp({ onUser }: { onUser: (user: User) => void }) {
-  const [restaurants, setRestaurants] = useState<DirectoryEntry[]>([]);
-  useEffect(
-    () =>
-      void api.directory().then(
-        (result) => setRestaurants(result.restaurants),
-        () => {},
-      ),
-    [],
-  );
-  const submit = useAction(async (form: FormData) => {
-    const text = (name: string) => String(form.get(name)).trim();
-    const partner = { restaurant_id: text('restaurant'), invite_code: text('code') };
-    onUser((await api.signUp({ name: text('name'), email: text('email'), password: text('password'), partner })).user);
-  });
-  return (
-    <form
-      className="space-y-5"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit.run(new FormData(event.currentTarget));
-      }}
-    >
-      <Field label="Restaurant">
-        <select name="restaurant" required className="field">
-          {restaurants.map(({ id, name, city }) => (
-            <option key={id} value={id}>
-              {name}, {city}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label="Invite code" hint="Twiggy sends one to each restaurant.">
-        <input name="code" required maxLength={80} autoComplete="off" className="field font-mono" />
-      </Field>
-      <Field label="Your name">
-        <input name="name" required maxLength={60} autoComplete="name" className="field" />
-      </Field>
-      <Credentials creating />
-      {submit.error && <Problem>{submit.error}</Problem>}
-      <button type="submit" className="btn btn-ink w-full text-lg" disabled={submit.busy}>
-        Open my kitchen
-      </button>
-    </form>
-  );
-}
-
 const PROMISES = [
   {
     title: 'Your allergies are checked in code',
@@ -166,7 +72,13 @@ const PROMISES = [
   },
 ];
 
-export function Landing({ meta, onUser }: { meta: Meta; onUser: (user: User) => void }) {
+interface Props {
+  meta: Meta;
+  onUser: (user: User) => void;
+  go: (path: string) => void;
+}
+
+export function Landing({ meta, onUser, go }: Props) {
   const [panel, setPanel] = useState<Panel>(null);
   const [examples, setExamples] = useState<ShowcaseExample[]>([]);
   const [wall, setWall] = useState<Array<{ name: string; cuisine: string }>>([]);
@@ -180,14 +92,16 @@ export function Landing({ meta, onUser }: { meta: Meta; onUser: (user: User) => 
     );
   }, []);
   const endpoint = `${window.location.origin}/mcp`;
-  const demo = useAction(async (role: 'user' | 'partner') => onUser((await api.demo(role)).user));
 
   return (
     <>
       <header className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-4 sm:px-6">
         <Wordmark />
         <span className="mr-auto" />
-        <button type="button" className="btn btn-sm" onClick={() => setPanel('signin')}>
+        <button type="button" className="btn btn-sm max-xs:hidden" onClick={() => go('/restaurant')}>
+          For restaurants
+        </button>
+        <button type="button" className="btn btn-ink btn-sm" onClick={() => setPanel('signin')}>
           Sign in
         </button>
       </header>
@@ -202,12 +116,7 @@ export function Landing({ meta, onUser }: { meta: Meta; onUser: (user: User) => 
               </p>
               <div className="flex flex-wrap gap-3">
                 {meta.demo_enabled && (
-                  <button
-                    type="button"
-                    className="btn btn-go min-h-13 px-6 text-xl"
-                    disabled={demo.busy}
-                    onClick={() => void demo.run('user')}
-                  >
+                  <button type="button" className="btn btn-go min-h-13 px-6 text-xl" onClick={() => setPanel('demo')}>
                     Try it now
                   </button>
                 )}
@@ -215,7 +124,6 @@ export function Landing({ meta, onUser }: { meta: Meta; onUser: (user: User) => 
                   Create an account
                 </button>
               </div>
-              {demo.error && <Problem>{demo.error}</Problem>}
             </div>
             <div
               className="grid grid-cols-3 gap-2.5 sm:gap-3.5 lg:-mr-[max(9rem,calc((100vw-80rem)/2+6rem))] lg:rotate-3"
@@ -279,27 +187,37 @@ export function Landing({ meta, onUser }: { meta: Meta; onUser: (user: User) => 
       </main>
       <footer className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-3 px-4 py-8 sm:px-6">
         <p className="mr-auto">A demo service with sample restaurants. No real food is cooked.</p>
-        {meta.demo_enabled && (
-          <button type="button" className="underline underline-offset-4" onClick={() => void demo.run('partner')}>
-            See the kitchen's side
-          </button>
-        )}
-        {meta.partner_signup_enabled && (
-          <button type="button" className="underline underline-offset-4" onClick={() => setPanel('partner')}>
-            Restaurant sign-up
-          </button>
-        )}
+        <button type="button" className="underline underline-offset-4" onClick={() => go('/restaurant')}>
+          Restaurant sign-in
+        </button>
       </footer>
 
       {panel === 'signin' && (
         <Dialog title="Sign in" onClose={() => setPanel(null)}>
-          <SignIn onUser={onUser} onCreate={() => setPanel('signup')} />
+          <SignIn role="user" onUser={onUser}>
+            <p>
+              New here?{' '}
+              <button type="button" className="underline underline-offset-4" onClick={() => setPanel('signup')}>
+                Create an account
+              </button>
+            </p>
+            <p>
+              Run a restaurant?{' '}
+              <button type="button" className="underline underline-offset-4" onClick={() => go('/restaurant')}>
+                Restaurant sign-in
+              </button>
+            </p>
+          </SignIn>
         </Dialog>
       )}
       {panel === 'signup' && <SignUp meta={meta} onUser={onUser} onClose={() => setPanel(null)} />}
-      {panel === 'partner' && (
-        <Dialog title="Restaurant sign-up" onClose={() => setPanel(null)}>
-          <PartnerSignUp onUser={onUser} />
+      {panel === 'demo' && (
+        <Dialog title="First, what can you eat?" onClose={() => setPanel(null)}>
+          <FoodRulesForm
+            meta={meta}
+            submitLabel="Start the demo"
+            onSubmit={async (rules) => onUser((await api.demo('user', rules)).user)}
+          />
         </Dialog>
       )}
     </>

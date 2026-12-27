@@ -137,6 +137,39 @@ describe('Genie with a language model', () => {
     assert.deepEqual([turn.kind, turn.reply, seen.length], ['question', 'Sweet or savoury?', 1]);
   });
 
+  for (const ending of ['instead?', 'instead.'])
+    it(`knows what a yes means when the model offers a dish in words, "${ending}"`, async () => {
+      const user = await makeUser(services, { allergens: ['egg'], city: 'Bengaluru' });
+      const found = services.catalogue.search(user, { query: 'schezwan fried rice', limit: 1 });
+      const dish = found.restaurants[0]!.top_dishes[0]!;
+      script = [
+        { calls: [['search_restaurants', { query: 'schezwan fried rice' }]] },
+        { text: `Egg fried rice has egg. We could try ${dish.name} from ${dish.restaurant_name} ${ending}` },
+      ];
+      const offer = await genie.chat(user, '2 egg fried rice');
+      assert.deepEqual(
+        offer.options.map(({ dish_id }) => dish_id),
+        [dish.id],
+      );
+      assert.equal((await services.carts.view(user)).item_count, 0);
+      const { kind, preview } = await genie.chat(user, 'yes');
+      assert.equal(kind, 'preview');
+      assert.deepEqual(
+        preview?.cart.items.map(({ dish_id, quantity }) => [dish_id, quantity]),
+        [[dish.id, 2]],
+      );
+    });
+
+  it('applies "no peanuts" from an earlier message to the tools the model uses', async () => {
+    const user = await makeUser(services, { diet: 'veg' });
+    const dabeli = services.catalogue.search(user, { query: 'dabeli' }).restaurants[0]!.top_dishes[0]!;
+    script = [{ text: 'Noted.' }, { calls: [['add_to_cart', { dish_id: dabeli.id }]] }, { text: 'That has peanut.' }];
+    await genie.chat(user, 'something spicy, no peanuts');
+    await genie.chat(user, 'get me the dabeli');
+    assert.equal(JSON.parse(seen.at(-1)!.messages.at(-1)!.content!).code, 'ALLERGEN_VIOLATION');
+    assert.equal((await services.carts.view(user)).item_count, 0);
+  });
+
   it('sends provider-specific fields back untouched', async () => {
     const extra = { extra_content: { google: { thought_signature: 'abc' } } };
     script = [{ calls: [['view_cart', {}]], extra }, { text: 'Your cart is empty.' }];

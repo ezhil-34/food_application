@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { config } from '../config.js';
 import { rupees } from '../lib/pricing.js';
+import { withRulesFrom } from '../services/catalogue.js';
 import type { Services } from '../services/index.js';
 import { ORDER_STATUSES, VEG_TYPES, type User } from '../types.js';
 
@@ -152,7 +153,11 @@ export const tools = {
       'Find open restaurants and their best matching dishes in one call. Only returns dishes this user can safely eat. ' +
       'Put food words in query ("paneer biryani") and use the filters for everything else.',
     input: {
-      query: z.string().max(80).optional().describe('Dish or restaurant name. Not for adjectives such as "spicy"'),
+      query: z
+        .string()
+        .max(80)
+        .optional()
+        .describe('Dish or restaurant name. Not for "spicy", "jain" or "gluten free", which have their own filters'),
       city: z.string().max(40).optional().describe("Defaults to the user's city"),
       cuisine: z.string().max(40).optional().describe('For example South Indian, Chinese, Desserts'),
       exclude_cuisines: z
@@ -161,7 +166,7 @@ export const tools = {
         .optional()
         .describe('For example ["Desserts"] when the user wants a meal'),
       veg_only: z.boolean().optional(),
-      jain_only: z.boolean().optional(),
+      jain_only: z.boolean().optional().describe('Set this for "jain food". Jain is not a cuisine'),
       min_rating: z.number().min(0).max(5).optional().describe('Lowest restaurant rating'),
       ...dishFilters,
       open_only: z.boolean().optional().describe('Default true. Closed restaurants cannot take orders'),
@@ -186,9 +191,10 @@ export const tools = {
     readOnly: true,
     run: async ({ services, user }, args) => {
       const result = services.catalogue.search(user, args);
-      const unknownCuisine = args.cuisine !== undefined && !services.catalogue.resolveCuisine(args.cuisine);
+      const { cuisine } = withRulesFrom(args);
+      const unknownCuisine = cuisine !== undefined && !services.catalogue.resolveCuisine(cuisine);
       const note = unknownCuisine
-        ? `No cuisine called "${args.cuisine}". Available: ${services.catalogue.cuisines.join(', ')}.`
+        ? `No cuisine called "${cuisine}". Available: ${services.catalogue.cuisines.join(', ')}.`
         : result.restaurants.length === 0
           ? result.blocked.count > 0
             ? 'Matching dishes exist but are unsafe for this user. Say why, then offer one from closest.'
@@ -288,7 +294,7 @@ export const tools = {
     title: 'Place order',
     description:
       `Place the previewed order. Only call this after the user has seen the preview and said yes. ` +
-      `Above ${threshold}, ask a second time and then pass confirm_high_value=true.`,
+      `Above ${threshold} the first call is always refused: ask a second time, then call again with confirm_high_value=true.`,
     input: {
       confirmation_id: z.string().max(80).describe('From preview_order'),
       confirm_high_value: z
@@ -311,6 +317,24 @@ export const tools = {
     readOnly: true,
     run: ({ services, user }, args) => services.orders.track(user, args.order_id),
     summarise: (output) => `${output.id} is ${output.status.toLowerCase().replaceAll('_', ' ')}`,
+  }),
+
+  get_delivery_code: define({
+    title: 'Get delivery code',
+    description:
+      'Get the code that proves the food was handed over. Works only while an order is out for delivery. ' +
+      'Show it to the user and tell them to give it to the rider at the door, after they have the food. Never send it to anyone else.',
+    input: { order_id: z.string().max(40) },
+    output: z.object({
+      order_id: z.string(),
+      restaurant_name: z.string(),
+      code: z.string(),
+      message: z.string(),
+    }),
+    readOnly: true,
+    run: ({ services, user }, args) => services.handover.codeFor(user, args.order_id),
+    // The trace is shown on screen and kept in the chat, so it does not repeat the code.
+    summarise: (output) => `Code ready for ${output.order_id}`,
   }),
 
   cancel_order: define({

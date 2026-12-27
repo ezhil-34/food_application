@@ -1,17 +1,22 @@
 import type {
+  AdminOverview,
   AssistantToken,
   CartView,
   ChatMessage,
+  DeliveryCode,
+  DeliveryView,
   Diet,
   DirectoryEntry,
   DishView,
   KitchenMessage,
+  KitchenThread,
   MenuResult,
   Meta,
   Order,
   OrderPreview,
   OrderStatus,
   PartnerDashboard,
+  PartnerInvite,
   PublicGroupOrder,
   SearchResult,
   ShowcaseExample,
@@ -100,6 +105,8 @@ export interface NewDish {
   prep_minutes: number;
 }
 
+const withKey = (key: string): Options => ({ headers: { Authorization: `Bearer ${key}` } });
+
 export const api = {
   meta: () => call<Meta>('GET', '/meta'),
   showcase: () =>
@@ -110,9 +117,10 @@ export const api = {
   signUp: (
     body: ProfileInput & { email: string; password: string; partner?: { restaurant_id: string; invite_code: string } },
   ) => call<{ user: User }>('POST', '/auth/signup', { body }),
-  signIn: (email: string, password: string) =>
-    call<{ user: User }>('POST', '/auth/login', { body: { email, password } }),
-  demo: (role: 'user' | 'partner') => call<{ user: User }>('POST', '/auth/demo', { body: { role } }),
+  signIn: (email: string, password: string, role: User['role']) =>
+    call<{ user: User }>('POST', '/auth/login', { body: { email, password, role } }),
+  demo: (role: User['role'], foodRules: Pick<ProfileInput, 'diet' | 'allergens'> = {}) =>
+    call<{ user: User }>('POST', '/auth/demo', { body: { role, ...foodRules } }),
   signOut: () => call<void>('POST', '/auth/logout'),
   updateProfile: (body: ProfileInput) => call<{ user: User }>('PATCH', '/auth/profile', { body }),
 
@@ -139,6 +147,12 @@ export const api = {
   orders: () => call<{ orders: Order[] }>('GET', '/orders'),
   cancel: (orderId: string) => call<{ order: Order }>('POST', `/orders/${orderId}/cancel`, { body: {} }),
 
+  deliveryCode: (orderId: string) => call<DeliveryCode>('GET', `/orders/${orderId}/delivery-code`),
+  confirmReceipt: (orderId: string) => call<{ order: Order }>('POST', `/orders/${orderId}/received`),
+  delivery: (token: string) => call<{ delivery: DeliveryView }>('GET', `/deliveries/${token}`),
+  completeDelivery: (token: string, code: string) =>
+    call<{ delivery: DeliveryView }>('POST', `/deliveries/${token}`, { body: { code } }),
+
   history: () => call<{ messages: ChatMessage[] }>('GET', '/chat'),
   clearChat: () => call<void>('DELETE', '/chat'),
 
@@ -158,10 +172,22 @@ export const api = {
   checkoutGroup: (id: string) =>
     call<{ preview: OrderPreview; skipped: SkippedItem[] }>('POST', `/groups/${id}/checkout`),
 
+  kitchenThreads: () => call<{ threads: KitchenThread[] }>('GET', '/kitchen/threads'),
+  markKitchenRead: (restaurantId: string) => call<void>('POST', `/kitchen/${restaurantId}/read`),
   kitchenThread: (restaurantId: string) =>
     call<{ messages: KitchenMessage[] }>('GET', `/kitchen/${restaurantId}/messages`),
   messageKitchen: (restaurantId: string, text: string) =>
     call<{ message: KitchenMessage }>('POST', `/kitchen/${restaurantId}/messages`, { body: { text } }),
+
+  admin: {
+    overview: (key: string) => call<AdminOverview>('GET', '/admin/overview', withKey(key)),
+    invite: (key: string, restaurant_id: string) =>
+      call<{ code: string; invite: PartnerInvite }>('POST', '/admin/invites', {
+        ...withKey(key),
+        body: { restaurant_id },
+      }),
+    revoke: (key: string, id: string) => call<void>('DELETE', `/admin/invites/${id}`, withKey(key)),
+  },
 
   partner: {
     dashboard: () => call<PartnerDashboard>('GET', '/partner/dashboard'),
@@ -169,6 +195,13 @@ export const api = {
     addDish: (body: NewDish) => call<{ dish: DishView }>('POST', '/partner/dishes', { body }),
     moveOrder: (orderId: string, status: OrderStatus) =>
       call<{ order: Order }>('POST', `/partner/orders/${orderId}/status`, { body: { status } }),
+    riderToken: (orderId: string) => call<{ token: string }>('GET', `/partner/orders/${orderId}/rider-link`),
+    handOver: (orderId: string, code: string) =>
+      call<{ order: Order }>('POST', `/partner/orders/${orderId}/handover`, { body: { code } }),
+    undelivered: (orderId: string, reason: string) =>
+      call<{ order: Order }>('POST', `/partner/orders/${orderId}/undelivered`, { body: { reason } }),
+    threads: () => call<{ threads: KitchenThread[] }>('GET', '/partner/threads'),
+    markRead: (userId: string) => call<void>('POST', `/partner/customers/${userId}/read`),
     thread: (userId: string) => call<{ messages: KitchenMessage[] }>('GET', `/partner/customers/${userId}/messages`),
     message: (userId: string, text: string) =>
       call<{ message: KitchenMessage }>('POST', `/partner/customers/${userId}/messages`, { body: { text } }),
@@ -217,12 +250,21 @@ interface LiveEvents {
   group: PublicGroupOrder;
 }
 
-/** Opens a server-sent event stream. The browser reconnects by itself. Returns a function that closes it. */
+/**
+ * Opens a server-sent event stream. The browser reconnects by itself, but events sent in between
+ * are lost, so `onReconnect` should load the current state again. Returns a function that closes it.
+ */
 export function listen(
   path: string,
   handlers: { [E in keyof LiveEvents]?: (data: LiveEvents[E]) => void },
+  onReconnect?: () => void,
 ): () => void {
   const source = new EventSource(`/api${path}`);
+  let opened = false;
+  source.addEventListener('open', () => {
+    if (opened) onReconnect?.();
+    opened = true;
+  });
   for (const [event, handler] of Object.entries(handlers)) {
     source.addEventListener(event, ({ data }: MessageEvent<string>) =>
       (handler as (data: unknown) => void)(JSON.parse(data)),

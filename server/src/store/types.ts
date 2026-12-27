@@ -8,7 +8,10 @@ export const COLLECTIONS = [
   'orders',
   'conversations',
   'kitchen_messages',
+  'kitchen_reads',
   'group_orders',
+  'handovers',
+  'partner_invites',
 ] as const;
 export type Collection = (typeof COLLECTIONS)[number];
 

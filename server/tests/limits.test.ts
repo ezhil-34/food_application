@@ -24,3 +24,11 @@ it('limits chat per person, not per network', async () => {
   assert.equal(statuses.at(-1), 429);
   assert.equal((await ask(calm)).status, 200);
 });
+
+it('slows down guessing the admin key, but not using it', async () => {
+  const open = (token: string) => app.call('GET', '/api/admin/overview', { token });
+  for (let i = 0; i < 12; i++) assert.equal((await open(process.env.ADMIN_KEY!)).status, 200);
+  const statuses: number[] = [];
+  for (let i = 0; i < 12; i++) statuses.push((await open('wrong')).status);
+  assert.deepEqual([statuses.filter((s) => s === 401).length, statuses.filter((s) => s === 429).length], [10, 2]);
+});

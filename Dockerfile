@@ -13,6 +13,7 @@ WORKDIR /app
 COPY --from=build /app/server/package.json server/
 COPY --from=build /app/server/node_modules server/node_modules
 COPY --from=build /app/server/dist server/dist
+COPY --from=build /app/server/reference server/reference
 COPY --from=build /app/web/dist web/dist
 COPY twiggy_genie_v1 twiggy_genie_v1
 RUN mkdir /data && chown node:node /data

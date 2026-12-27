@@ -9,10 +9,11 @@ import { authenticate, requireSameOrigin } from './http/auth.js';
 import { errorHandler } from './http/errors.js';
 import { apiLimiter } from './http/limits.js';
 import { authRoutes, evalRoutes } from './http/routes/account.js';
+import { adminRoutes } from './http/routes/admin.js';
 import { chatRoutes } from './http/routes/chat.js';
 import { commerceRoutes } from './http/routes/commerce.js';
 import { metaRoutes } from './http/routes/meta.js';
-import { groupRoutes, kitchenChatRoutes, partnerRoutes } from './http/routes/social.js';
+import { deliveryRoutes, groupRoutes, kitchenChatRoutes, partnerRoutes } from './http/routes/social.js';
 import { mcpRouter } from './mcp/http.js';
 import type { Services } from './services/index.js';
 
@@ -48,6 +49,8 @@ export function createApp(services: Services): Express {
   api.use('/eval', evalRoutes(services));
   api.use('/auth', authRoutes(services));
   api.use('/groups', groupRoutes(services));
+  api.use('/deliveries', deliveryRoutes(services));
+  api.use('/admin', adminRoutes(services));
   api.use(authenticate(services));
   api.use('/chat', chatRoutes(new Genie(services)));
   api.use('/kitchen', kitchenChatRoutes(services));

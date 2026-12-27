@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { plural, rupees } from '../lib/format';
 import { useAction, useSeconds } from '../lib/hooks';
 import { useSession } from '../lib/session';
@@ -37,11 +37,17 @@ function Confirm({ preview, onPlaced }: { preview: OrderPreview; onPlaced: () =>
   const { total } = preview.cart;
 
   const place = useAction(async () => {
-    if (preview.high_value_warning && !askedTwice) return setAskedTwice(true);
-    const { order } = await api.place(preview.confirmation_id, askedTwice);
-    upsertOrder(order);
-    setPreview(null);
-    onPlaced();
+    try {
+      const { order } = await api.place(preview.confirmation_id, askedTwice);
+      upsertOrder(order);
+      setPreview(null);
+      onPlaced();
+    } catch (error) {
+      // The server refuses a large order the first time, so that it is always asked about twice.
+      const asksAgain = error instanceof ApiError && error.code === 'HIGH_VALUE_CONFIRMATION_REQUIRED';
+      if (!asksAgain || askedTwice) throw error;
+      setAskedTwice(true);
+    }
   });
 
   return (

@@ -75,13 +75,7 @@ function Restaurant({ restaurant, onClose }: { restaurant: RestaurantView; onClo
         {share.error && <Problem>{share.error}</Problem>}
         {talking && (
           <div className="border-2 border-line p-4">
-            <KitchenChat
-              me="user"
-              restaurantId={restaurant.id}
-              customerId={user.id}
-              load={() => api.kitchenThread(restaurant.id)}
-              send={(text) => api.messageKitchen(restaurant.id, text)}
-            />
+            <KitchenChat restaurantId={restaurant.id} customerId={user.id} />
           </div>
         )}
         {conflict && (
@@ -147,8 +141,6 @@ const SPICE = [
   { label: 'Mild', filters: { max_spice: 2 } },
   { label: 'Spicy', filters: { min_spice: 3 } },
 ];
-const PRICES = [150, 250, 400];
-const TIMES = [30, 45];
 const SORTS = [
   { value: 'rating', label: 'Best rated' },
   { value: 'eta', label: 'Fastest' },
@@ -241,7 +233,7 @@ export function Menu() {
             onChange={(event) => update({ max_price: number(event.target.value) })}
           >
             <option value="">Any price</option>
-            {PRICES.map((price) => (
+            {meta.price_steps.map((price) => (
               <option key={price} value={price}>
                 Up to {rupees(price)} a dish
               </option>
@@ -254,7 +246,7 @@ export function Menu() {
             onChange={(event) => update({ max_eta_minutes: number(event.target.value) })}
           >
             <option value="">Any time</option>
-            {TIMES.map((minutes) => (
+            {meta.minute_steps.map((minutes) => (
               <option key={minutes} value={minutes}>
                 Within {minutes} min
               </option>

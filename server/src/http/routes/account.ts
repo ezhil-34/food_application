@@ -34,26 +34,27 @@ export function authRoutes(services: Services): Router {
   });
 
   router.post('/login', credentialLimiter, async (req, res) => {
-    const { email, password } = schemas.signIn.parse(req.body);
-    await startSession(res, await accounts.signIn(email, password));
+    const { email, password, role } = schemas.signIn.parse(req.body);
+    await startSession(res, await accounts.signIn(email, password, role));
   });
 
   /** Each demo visitor gets their own throwaway account, so there is no shared password to leak. */
   router.post('/demo', accountLimiter, async (req, res) => {
     if (!config.DEMO_ENABLED) throw new AppError('DEMO_DISABLED', 'Demo accounts are turned off.', 404);
-    const { role } = z.object({ role: z.enum(['user', 'partner']).default('user') }).parse(req.body ?? {});
+    const { role, ...foodRules } = schemas.demo.parse(req.body ?? {});
+    const restaurant = config.DEMO_PARTNER_RESTAURANT_ID
+      ? catalogue.restaurant(config.DEMO_PARTNER_RESTAURANT_ID)
+      : catalogue.listRestaurants().find((r) => r.is_open)!;
     if (role === 'partner') {
-      const restaurant = config.DEMO_PARTNER_RESTAURANT_ID
-        ? catalogue.restaurant(config.DEMO_PARTNER_RESTAURANT_ID)
-        : catalogue.listRestaurants().find((r) => r.is_open)!;
       const partner = await accounts.createSandboxUser(
-        { name: 'Demo kitchen', city: restaurant.city, address: restaurant.name, diet: 'nonveg' },
+        { name: 'Demo kitchen', city: restaurant.city, address: restaurant.name },
         restaurant.id,
       );
       return startSession(res, partner);
     }
-    const user = await accounts.createSandboxUser({ name: 'Guest', diet: 'veg', allergens: ['peanut'] });
-    await orders.seedPastOrder(user);
+    const user = await accounts.createSandboxUser({ name: 'Guest', city: restaurant.city, ...foodRules });
+    // The past order comes from the demo kitchen, so the two demo accounts can write to each other.
+    await orders.seedPastOrder(user, restaurant.id);
     return startSession(res, user);
   });
 

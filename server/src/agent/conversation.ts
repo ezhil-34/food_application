@@ -3,10 +3,16 @@ import type { ChatMessage, Diet, DishOption, DishView } from '../types.js';
 import type { Language } from './lexicon.js';
 import type { OrderRequest } from './understand.js';
 
+export interface Portion {
+  option: DishOption;
+  quantity: number;
+}
+
 /** What a bare "yes" would mean right now. Only code reads or writes this, never the model. */
 export type Pending =
-  | { kind: 'place'; confirmation_id: string; total: number; high_value: boolean; asked_twice: boolean }
+  | { kind: 'place'; confirmation_id: string; total: number; asked_twice: boolean }
   | { kind: 'add_dish'; option: DishOption; quantity: number; replace: boolean }
+  | { kind: 'add_several'; items: Portion[]; replace: boolean }
   | { kind: 'restaurant'; restaurant_id: string; request: OrderRequest }
   | { kind: 'details'; request: OrderRequest };
 

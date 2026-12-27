@@ -35,6 +35,27 @@ describe('allergen names', () => {
   it('drops blanks and duplicates', () =>
     assert.deepEqual(canonicalAllergenList(['', ' ', 'milk', 'dairy']), ['dairy']));
 
+  it('finds the allergen inside a longer phrase', () => {
+    for (const [phrase, ids] of [
+      ['lactose intolerant', ['dairy']],
+      ['lactose_intolerant', ['dairy']],
+      ['Dairy Products', ['dairy']],
+      ['soy sauce', ['soy']],
+      ['shell fish', ['shellfish']],
+      ['gluten-free', ['gluten']],
+      ['no peanuts', ['peanut']],
+      ['peanut butter', ['peanut']],
+      ['wheat/gluten', ['gluten']],
+      ['none', []],
+      ['almond milk', ['dairy', 'tree_nut']],
+    ] as const) {
+      assert.deepEqual(canonicalAllergens(phrase).sort(), [...ids], phrase);
+    }
+    // Part of it is unknown, so the phrase is kept and the preview warns about it.
+    assert.deepEqual(canonicalAllergens('coconut milk'), ['dairy', 'coconut_milk']);
+    assert.deepEqual(canonicalAllergenList(canonicalAllergens('coconut milk')), ['dairy', 'coconut_milk']);
+    assert.deepEqual(canonicalAllergens('eggplant'), ['eggplant']);
+  });
   it('infers allergens a label leaves out', () => {
     assert.ok(dishAllergens(dish({ name: 'Fish Fry' })).includes('fish'));
     assert.ok(dishAllergens(dish({ name: 'Paneer Roll' })).includes('dairy'));

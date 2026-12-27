@@ -2,34 +2,10 @@ import { Router } from 'express';
 import { config, llmConfigured } from '../../config.js';
 import { allergenLabel, KNOWN_ALLERGENS } from '../../lib/allergens.js';
 import { billFor } from '../../lib/pricing.js';
+import { MENU, SHOWCASE } from '../../lib/reference.js';
 import { tools, toolNames } from '../../mcp/tools.js';
-import type { SearchFilters } from '../../services/catalogue.js';
 import type { Services } from '../../services/index.js';
-import { DIETS, type Diet, type DirectoryEntry, type Meta, type ShowcaseExample } from '../../types.js';
-
-const SHOWCASE: Array<{ says: string; diet: Diet; allergens: string[]; city: string; filters: SearchFilters }> = [
-  {
-    says: "Something spicy under ₹300, no peanuts, I'm vegetarian",
-    diet: 'veg',
-    allergens: ['peanut'],
-    city: 'Bengaluru',
-    filters: { min_spice: 3, max_total: 300 },
-  },
-  {
-    says: 'Do logon ke liye chicken biryani bhej do',
-    diet: 'nonveg',
-    allergens: ['dairy'],
-    city: 'Hyderabad',
-    filters: { query: 'chicken biryani', quantity: 2 },
-  },
-  {
-    says: 'कुछ मीठा मंगवाओ, बिना नट्स',
-    diet: 'jain',
-    allergens: ['peanut', 'tree_nut'],
-    city: 'Pune',
-    filters: { cuisine: 'Desserts' },
-  },
-];
+import { DIETS, type DirectoryEntry, type Meta, type ShowcaseExample } from '../../types.js';
 
 const WALL_SIZE = 12;
 
@@ -55,8 +31,11 @@ export function metaRoutes({ catalogue, store }: Services): Router {
       default_budget: config.DEFAULT_BUDGET,
       max_item_quantity: config.MAX_ITEM_QUANTITY,
       order_stage_ms: config.ORDER_STAGE_INTERVAL_MS,
+      delivery_code_length: config.DELIVERY_CODE_LENGTH,
+      price_steps: MENU.price_steps,
+      minute_steps: MENU.minute_steps,
+      chat_starters: MENU.chat_starters,
       demo_enabled: config.DEMO_ENABLED,
-      partner_signup_enabled: Boolean(config.PARTNER_INVITE_SECRET),
       assistant: llmConfigured
         ? { engine: 'llm', model: config.LLM_MODEL ?? null }
         : { engine: 'planner', model: null },
@@ -66,7 +45,9 @@ export function metaRoutes({ catalogue, store }: Services): Router {
 
   /** Landing page examples, answered by the same search the assistants use. */
   router.get('/showcase', (_req, res) => {
-    const examples = SHOWCASE.flatMap(({ says, diet, allergens, city, filters }): ShowcaseExample[] => {
+    const examples = SHOWCASE.flatMap(({ says, diet, allergens, filters, ...example }): ShowcaseExample[] => {
+      const city = catalogue.resolveCity(example.city);
+      if (!city) return [];
       const eater = { diet, allergens, city, ...catalogue.centreOf(city) };
       const { restaurants, blocked } = catalogue.search(eater, { ...filters, limit: 1, dishes_per_restaurant: 1 });
       const dish = restaurants[0]?.top_dishes[0];

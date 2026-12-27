@@ -1,32 +1,4 @@
-/**
- * Canonical allergens and the words people (and menus) use for them.
- * `ingredients` are foods that contain the allergen; `names` are the allergen itself.
- */
-const ALLERGENS: Record<string, { names: string[]; ingredients: string[] }> = {
-  peanut: { names: ['peanut', 'groundnut', 'moongfali', 'mungfali'], ingredients: [] },
-  tree_nut: {
-    names: ['tree nut', 'treenut'],
-    ingredients: ['almond', 'cashew', 'walnut', 'pistachio', 'hazelnut', 'badam', 'kaju', 'pista', 'akhrot'],
-  },
-  dairy: {
-    names: ['dairy', 'milk', 'lactose', 'doodh'],
-    ingredients: ['paneer', 'cheese', 'butter', 'ghee', 'curd', 'dahi', 'cream', 'malai'],
-  },
-  gluten: { names: ['gluten', 'wheat', 'maida', 'atta'], ingredients: [] },
-  soy: { names: ['soy', 'soya', 'soybean'], ingredients: ['tofu'] },
-  egg: { names: ['egg', 'anda', 'ande'], ingredients: ['omelette'] },
-  shellfish: {
-    names: ['shellfish', 'crustacean'],
-    ingredients: ['prawn', 'shrimp', 'crab', 'lobster', 'jhinga'],
-  },
-  fish: { names: ['fish', 'machli', 'machhi'], ingredients: ['surmai', 'pomfret'] },
-};
-
-/** Umbrella words that must block every allergen they could mean. */
-const GROUPS: Record<string, string[]> = {
-  nut: ['peanut', 'tree_nut'],
-  seafood: ['shellfish', 'fish'],
-};
+import { ALLERGEN_GROUPS as GROUPS, ALLERGENS } from './reference.js';
 
 const normaliseWord = (raw: string) =>
   raw
@@ -44,10 +16,11 @@ for (const [word, ids] of Object.entries(GROUPS)) byWord.set(word, ids);
 
 export const KNOWN_ALLERGENS = Object.keys(ALLERGENS);
 
+/** Allergens that menus give information about. */
+export const isTracked = (id: string) => ALLERGENS[id]?.tracked ?? false;
+
 /** Every single- or multi-word term that refers to an allergen, longest first. */
-export const ALLERGEN_TERMS = [...byWord.keys()]
-  .map((word) => word.replace(/_/g, ' '))
-  .sort((a, b) => b.length - a.length);
+export const ALLERGEN_TERMS = [...byWord.keys()].sort((a, b) => b.length - a.length);
 
 export const isAllergenName = (word: string) => {
   const key = normaliseWord(word);
@@ -56,11 +29,33 @@ export const isAllergenName = (word: string) => {
   );
 };
 
-/** Unknown words are kept as slugs so a dish name can still match them. */
+/** Words around an allergen that add nothing: "lactose intolerant", "dairy products", "soy sauce", "no nuts". */
+const FILLER = new Set(
+  (
+    'a an and any all or of the my no not none nil nothing to with allergic allergy allergies intolerant intolerance ' +
+    'sensitive sensitivity free product products item items food foods sauce'
+  ).split(' '),
+);
+
+/**
+ * Finds every known allergen in a phrase. What is left over is kept as a slug, so a dish
+ * name can still match it and the preview can say that menus don't cover it.
+ */
 export function canonicalAllergens(raw: string): string[] {
-  const word = normaliseWord(raw);
-  if (!word) return [];
-  return byWord.get(word) ?? [word.replace(/ /g, '_')];
+  const phrase = normaliseWord(raw);
+  const exact = byWord.get(phrase);
+  if (exact) return exact;
+
+  const found = new Set<string>();
+  let rest = phrase;
+  for (const term of ALLERGEN_TERMS) {
+    const without = rest.replace(new RegExp(`\\b${term}(s|es)?\\b`, 'g'), ' ');
+    if (without === rest) continue;
+    byWord.get(term)!.forEach((id) => found.add(id));
+    rest = without;
+  }
+  const unexplained = rest.split(/[^\p{L}\p{M}\p{N}]+/u).some((word) => word && !FILLER.has(word));
+  return unexplained ? [...found, phrase.replace(/ /g, '_')] : [...found];
 }
 
 export const canonicalAllergenList = (raw: readonly string[]) => [...new Set(raw.flatMap(canonicalAllergens))];

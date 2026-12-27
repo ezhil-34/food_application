@@ -3,13 +3,16 @@ import { config } from '../config.js';
 import { canonicalAllergenList } from '../lib/allergens.js';
 import { AppError } from '../lib/errors.js';
 import { distanceKm } from '../lib/geo.js';
-import { hashPassword, randomToken, readableId, safeEqual, sha256, verifyPassword } from '../lib/secrets.js';
+import { hashPassword, randomToken, readableId, sha256, verifyPassword } from '../lib/secrets.js';
 import type { Store } from '../store/index.js';
-import type { Diet, GeoPoint, User } from '../types.js';
+import type { Diet, GeoPoint, Role, User } from '../types.js';
 import type { Catalogue } from './catalogue.js';
+import type { InviteService } from './invites.js';
 
-interface UserDoc extends Omit<User, 'role'> {
+interface UserDoc extends Omit<User, 'role' | 'allergens_confirmed'> {
   role: string;
+  /** Missing on accounts made before the app asked. */
+  allergens_confirmed?: boolean;
   password_hash: string | null;
   password_salt: string | null;
 }
@@ -46,8 +49,6 @@ export interface ProfileInput {
   budget?: number;
 }
 
-const DEFAULT_DIET: Diet = 'veg';
-
 const toUser = (doc: UserDoc): User => ({
   id: doc.id,
   email: doc.email,
@@ -61,19 +62,11 @@ const toUser = (doc: UserDoc): User => ({
   lng: doc.lng,
   diet: doc.diet,
   allergens: canonicalAllergenList(doc.allergens),
+  allergens_confirmed: doc.allergens_confirmed ?? doc.allergens.length > 0,
   budget: doc.budget,
   sandbox: doc.sandbox ?? false,
   created_at: doc.created_at,
 });
-
-export function partnerInviteCode(restaurantId: string): string | null {
-  if (!config.PARTNER_INVITE_SECRET) return null;
-  return crypto
-    .createHmac('sha256', config.PARTNER_INVITE_SECRET)
-    .update(restaurantId)
-    .digest('base64url')
-    .slice(0, 20);
-}
 
 export class AccountService {
   /** Checked when an email is unknown, so both failures take the same time. */
@@ -82,6 +75,7 @@ export class AccountService {
   constructor(
     private readonly store: Store,
     private readonly catalogue: Catalogue,
+    private readonly invites: InviteService,
   ) {}
 
   private resolveProfile(input: ProfileInput, current?: User) {
@@ -101,8 +95,9 @@ export class AccountService {
       address: input.address?.trim() || (moved ? `${city} city centre` : current.address),
       lat,
       lng,
-      diet: input.diet ?? current?.diet ?? DEFAULT_DIET,
+      diet: input.diet ?? current?.diet ?? config.DEFAULT_DIET,
       allergens: input.allergens ? canonicalAllergenList(input.allergens) : (current?.allergens ?? []),
+      allergens_confirmed: input.allergens !== undefined || (current?.allergens_confirmed ?? false),
       budget: input.budget ?? current?.budget ?? config.DEFAULT_BUDGET,
     };
   }
@@ -131,10 +126,6 @@ export class AccountService {
     let profile: ProfileInput = input;
     if (partner) {
       const restaurant = this.catalogue.restaurant(partner.restaurant_id);
-      const expected = partnerInviteCode(restaurant.id);
-      if (!expected || !safeEqual(partner.invite_code, expected)) {
-        throw new AppError('INVALID_INVITE', 'That invite code is not valid for this restaurant.', 403);
-      }
       partnerFields.role = 'partner';
       partnerFields.restaurant_id = restaurant.id;
       profile = { ...input, city: restaurant.city, address: restaurant.name };
@@ -147,12 +138,24 @@ export class AccountService {
       if ((await tx.find('users', { email })).length > 0) {
         throw new AppError('EMAIL_TAKEN', 'An account with this email already exists.', 409);
       }
+      const spendInvite =
+        partner && doc.restaurant_id
+          ? await this.invites.claim(tx, doc.restaurant_id, partner.invite_code, doc.id)
+          : null;
+      spendInvite?.();
       tx.set('users', doc.id, doc);
     });
     return toUser(doc);
   }
 
-  async signIn(email: string, password: string): Promise<User> {
+  /** Restaurants that a real person signs in for. */
+  async staffedRestaurants(): Promise<Set<string>> {
+    const partners = await this.store.find<UserDoc>('users', { role: 'partner', sandbox: false });
+    return new Set(partners.flatMap(({ restaurant_id }) => restaurant_id ?? []));
+  }
+
+  /** `door` is the sign-in page that was used. The wrong one is only named once the password is right. */
+  async signIn(email: string, password: string, door?: Role): Promise<User> {
     const [doc] = await this.store.find<UserDoc>('users', { email: email.trim().toLowerCase() });
     const stored =
       doc?.password_hash && doc.password_salt ? { hash: doc.password_hash, salt: doc.password_salt } : await this.decoy;
@@ -160,7 +163,17 @@ export class AccountService {
     if (!doc?.password_hash || !matches) {
       throw new AppError('INVALID_CREDENTIALS', 'Email or password is incorrect.', 401);
     }
-    return toUser(doc);
+    const user = toUser(doc);
+    if (door && user.role !== door) {
+      throw new AppError(
+        'WRONG_SIGN_IN',
+        user.role === 'partner'
+          ? 'This account belongs to a restaurant. Use the restaurant sign-in.'
+          : 'This account is for ordering food. Use the customer sign-in.',
+        403,
+      );
+    }
+    return user;
   }
 
   /** Throwaway account for demos and automated tests. */
